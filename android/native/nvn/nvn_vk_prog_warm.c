@@ -544,6 +544,16 @@ int nvk_prog_warm_load(void) {
     uint8_t *buf = NULL; size_t len = 0;
     // 采集局的记录只来自本局实际绘制；历史配方不能作普通程序的管线真值。
     int capture = nvk_warm_capture_enabled();
+    // 调试开关（缺省关）：只删本游戏的程序暖清单，随后自然 ENOENT 进随包种子路径。
+    if (!capture && nvn_plat_flag("nvk_clear_warm_cache", 0)) {
+        const int ur = unlink(path);
+        const int ue = ur ? errno : 0;
+        char m[512];
+        if (ur == 0) snprintf(m, sizeof m, "nvk_clear_warm_cache=1：已删除本机程序暖清单 %.300s，走随包种子", path);
+        else if (ue == ENOENT) snprintf(m, sizeof m, "nvk_clear_warm_cache=1：本机程序暖清单不存在，无需删除 %.300s", path);
+        else snprintf(m, sizeof m, "nvk_clear_warm_cache=1：删除本机程序暖清单失败(%d) %.300s", ue, path);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", m);
+    }
     int rf = capture ? -1 : read_file(path, 0, &buf, &len);
     int e = capture ? ENOENT : rf ? errno : 0;
     // 首局（本机还没有清单）：读随包种子。有本机清单一律用本机的，种子不读。

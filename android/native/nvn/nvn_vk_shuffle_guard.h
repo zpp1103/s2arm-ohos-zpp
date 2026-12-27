@@ -96,13 +96,13 @@ static inline int nvn_vk_shuffle_guard(const uint32_t *w, uint32_t nw, uint32_t 
     if (!ty || !scalar || !mark || !is_type) { free(ty); free(scalar); free(mark); free(is_type); return -2; }
     uint32_t t_bool = 0, t_u32 = 0, t_v4u = 0, t_pin = 0, c_true = 0, v_lane = 0, v_size = 0, entry_fn = 0;
     uint32_t first_fn = 0, last_cap = 0, entry_at = 0, n_entry = 0;
-    int has_ballot = 0, has_shuffle = 0, rc = 0, in_fn = 0;
+    int has_ballot = 0, has_shuffle = 0, is_fragment = 0, rc = 0, in_fn = 0;
     for (uint32_t p = 5; p < nw;) {
         const uint32_t *q = w + p, wc = q[0] >> 16, op = q[0] & 0xffff;
         if (!wc || p + wc > nw) { rc = -1; goto done; }
         if (op >= SpvOpTypeVoid && op <= SpvOpTypeForwardPointer && wc >= 2 && q[1] < bound) is_type[q[1]] = 1;
         if (op == SpvOpCapability) { last_cap = p + wc; if (q[1] == SpvCapabilityGroupNonUniformBallot) has_ballot = 1; }
-        else if (op == SpvOpEntryPoint) { entry_at = p; n_entry++; entry_fn = q[2]; }
+        else if (op == SpvOpEntryPoint) { entry_at = p; n_entry++; entry_fn = q[2]; is_fragment = (q[1] == SpvExecutionModelFragment); }
         else if (op == SpvOpTypeBool) { t_bool = q[1]; scalar[q[1]] = 1; }
         else if (op == SpvOpTypeInt) { scalar[q[1]] = 1; if (q[2] == 32 && q[3] == 0) t_u32 = q[1]; }
         else if (op == SpvOpTypeFloat) scalar[q[1]] = 1;
@@ -206,8 +206,16 @@ static inline int nvn_vk_shuffle_guard(const uint32_t *w, uint32_t nw, uint32_t 
             for (i = 5; i < o.n;) { const uint32_t op = o.d[i] & 0xffff, wc = o.d[i] >> 16; if (op >= SpvOpTypeVoid && op <= SpvOpTypeForwardPointer) break; i += wc; }
             at = i;
             shg_put(&d, o.d, at);
-            if (add_lane) { const uint32_t c[] = {(4u << 16) | SpvOpDecorate, v_lane, SpvDecorationBuiltIn, SpvBuiltInSubgroupLocalInvocationId}; shg_put(&d, c, 4); }
-            if (add_size) { const uint32_t c[] = {(4u << 16) | SpvOpDecorate, v_size, SpvDecorationBuiltIn, SpvBuiltInSubgroupSize}; shg_put(&d, c, 4); }
+            if (add_lane) {
+                const uint32_t c[] = {(4u << 16) | SpvOpDecorate, v_lane, SpvDecorationBuiltIn, SpvBuiltInSubgroupLocalInvocationId};
+                shg_put(&d, c, 4);
+                if (is_fragment) { const uint32_t f[] = {(3u << 16) | SpvOpDecorate, v_lane, SpvDecorationFlat}; shg_put(&d, f, 3); }
+            }
+            if (add_size) {
+                const uint32_t c[] = {(4u << 16) | SpvOpDecorate, v_size, SpvDecorationBuiltIn, SpvBuiltInSubgroupSize};
+                shg_put(&d, c, 4);
+                if (is_fragment) { const uint32_t f[] = {(3u << 16) | SpvOpDecorate, v_size, SpvDecorationFlat}; shg_put(&d, f, 3); }
+            }
             shg_put(&d, o.d + at, o.n - at);
             free(o.d);
             o = d;

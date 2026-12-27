@@ -8,4 +8,9 @@
 #error "需要 -DT_EXPECT_SPLIT=<期望笔数>"
 #endif
 _Static_assert(NVK_SPLIT_DRAWS_DEFAULT == T_EXPECT_SPLIT, "交段笔数缺省值与期望不符");
+#if defined(__OHOS__)
+_Static_assert(NVK_SPLIT_IDLE_PASS_DEFAULT == 64, "鸿蒙仍需保留通道内空闲交段");
+#else
+_Static_assert(NVK_SPLIT_IDLE_PASS_DEFAULT == 0, "其余平台缺省不在通道内空闲交段");
+#endif
 int main(void) { return 0; }

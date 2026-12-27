@@ -463,11 +463,13 @@ static void s2a_fatal_emit(const char *message, size_t n) {
     }
     // 同一行再落 red.log：脚本/无 root 取证优先读 red.log；实现只 open/write/fsync，
     // 与 fatal 行同一异步信号安全口径。
-    // 只在 __ANDROID__ 下引用：red.log 是安卓侧文件（android/native/redlog.c 提供）；
-    // 宿主 / 原生单测（make native-test-*，单个 .c 直接链）没有这个实现，若在 macOS 上留下未定义
-    // 弱引用，ld64 会拒绝链接（ELF 允许，所以 Linux 单测看不出来）。Android 内部保持弱符号：
-    // engine=OFF / 诊断目标没链 redlog.c 时自然跳过。
-#if defined(__ANDROID__)
+    // 只在 __ANDROID__ / __OHOS__ 下引用：red.log 是移动侧文件（android/native/redlog.c，
+    // OHOS 直连构建同样显式编入，ohos/native/CMakeLists.txt）；宿主 / 原生单测（make native-test-*，
+    // 单个 .c 直接链）没有这个实现，若在 macOS 上留下未定义弱引用，ld64 会拒绝链接（ELF 允许，
+    // 所以 Linux 单测看不出来）。移动侧内部保持弱符号：engine=OFF / 诊断目标没链 redlog.c 时自然跳过。
+    // OHOS 的目录由 upstream_glue_ohos.c 起局绑 docs 根时注入（s2a_android_redlog_set_dir）；
+    // s2a_crashlog 对 /dev/socket/logdw 的 connect 失败自然 no-op，鸿蒙无害。
+#if defined(__ANDROID__) || defined(__OHOS__)
     {
         extern void s2a_android_redlog_write(const char *, size_t) __attribute__((weak));
         if (s2a_android_redlog_write) s2a_android_redlog_write(message, n);

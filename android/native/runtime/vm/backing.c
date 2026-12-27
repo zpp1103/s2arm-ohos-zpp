@@ -47,9 +47,15 @@ typedef struct {
 
 static pthread_mutex_t g_bk_mu = PTHREAD_MUTEX_INITIALIZER;   // 叶子锁：持有时不取其它锁
 static int g_bk_fd = -1;
+static dev_t g_bk_dev;
+static ino_t g_bk_ino;
+static int g_bk_id_ok;
 // 仅文件背板启用时，普通堆头部另用有界的共享内存。范围在首次 open 时确定，此后不迁移。
 // 按需分配，不锁页；保护窗口内反复改写的页不进入文件写回。实际热度由设备与工作负载决定。
 static int g_ram_fd = -1;
+static dev_t g_ram_dev;
+static ino_t g_ram_ino;
+static int g_ram_id_ok;
 static uint64_t g_ram_lo, g_ram_hi;
 static int backing_memfd(void) {
     int fd = (int)syscall(SYS_memfd_create, "s2a-guest", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
@@ -292,15 +298,62 @@ static int backing_native_prot(uint32_t prot, int *out) {
     return 0;
 }
 
+// 仅当 fstat(fd) 受限时（如 OHOS 沙盒返回 EACCES），在 selfcheck 已有共享 probe 映射期间
+// 只读查询 /proc/self/maps 获取本进程 probe 页的 (dev, ino) 并缓存；失败严格 fail-closed。
+static int backing_probe_vma_id(uintptr_t addr, dev_t *out_dev, ino_t *out_ino) {
+    static _Atomic int logged;
+    FILE *maps = fopen("/proc/self/maps", "re");
+    if (!maps) {
+        if (!atomic_exchange(&logged, 1))
+            fprintf(stderr, "s2a: backing vma id probe failed (fopen maps errno=%d)\n", errno);
+        return 0;
+    }
+    char line[512], prot[5];
+    int found = 0;
+    while (fgets(line, sizeof line, maps)) {
+        unsigned long lo, hi, off, ino;
+        unsigned maj, min;
+        if (sscanf(line, "%lx-%lx %4s %lx %x:%x %lu", &lo, &hi, prot, &off, &maj, &min, &ino) != 7) continue;
+        if (hi <= addr) continue;
+        if (lo <= addr && addr < hi) {
+            if (prot[3] == 's' && off == 0 && ino != 0) {
+                *out_dev = makedev(maj, min);
+                *out_ino = (ino_t)ino;
+                found = 1;
+            }
+            break;
+        }
+        break;
+    }
+    fclose(maps);
+    if (!found && !atomic_exchange(&logged, 1))
+        fprintf(stderr, "s2a: backing vma id probe failed (no matching shared off=0 ino!=0 vma)\n");
+    return found;
+}
+
 // open 自检：同一背板上映射、写入、打洞、读回零。任何一步失败都回 errno，
-// 不退回共享匿名映射。
-static int backing_selfcheck_locked(void) {
+// 不退回共享匿名映射。顺便记录背板 (dev, ino) 供 direct_backing 在 fstat 受限时核对。
+static int backing_selfcheck_locked(dev_t *out_dev, ino_t *out_ino, int *out_ok, const char **out_via) {
+    *out_dev = 0;
+    *out_ino = 0;
+    *out_ok = 0;
+    *out_via = "none";
     uint64_t page;
     int error = backing_page(&page);
     if (error) return error;
     uint8_t *probe = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE,
                           MAP_SHARED, g_bk_fd, 0);
     if (probe == MAP_FAILED) return errno;
+    struct stat st;
+    if (!fstat(g_bk_fd, &st)) {
+        *out_dev = st.st_dev;
+        *out_ino = st.st_ino;
+        *out_ok = 1;
+        *out_via = "fstat";
+    } else if (backing_probe_vma_id((uintptr_t)probe, out_dev, out_ino)) {
+        *out_ok = 1;
+        *out_via = "vma_probe";
+    }
     probe[0] = 0x5a;
     probe[page - 1] = 0xa5;
     int deferred = 0;
@@ -352,10 +405,21 @@ static int backing_install_locked(int fd, uint64_t rounded) {
     } else {
         g_bk_fd = fd;
         g_bk_limit = rounded;
-        error = backing_selfcheck_locked();
-        if (!error) return 0;
+        dev_t dev = 0; ino_t ino = 0; int id_ok = 0; const char *via = "none";
+        error = backing_selfcheck_locked(&dev, &ino, &id_ok, &via);
+        if (!error) {
+            g_bk_dev = dev;
+            g_bk_ino = ino;
+            g_bk_id_ok = id_ok;
+            fprintf(stderr, "s2a: backing open id_ok=%d via=%s dev=%lu ino=%lu\n",
+                    g_bk_id_ok, via, (unsigned long)g_bk_dev, (unsigned long)g_bk_ino);
+            return 0;
+        }
         g_bk_fd = -1;
         g_bk_limit = 0;
+        g_bk_dev = 0;
+        g_bk_ino = 0;
+        g_bk_id_ok = 0;
     }
     close(fd);
     return error;
@@ -378,10 +442,14 @@ static void backing_reserve_heap_locked(void) {
     // 验证内存段同样支持共享写与打洞；启用前失败就沿用单文件。
     int disk = g_bk_fd;
     g_bk_fd = fd;
-    int error = backing_selfcheck_locked();
+    dev_t ram_dev = 0; ino_t ram_ino = 0; int ram_id_ok = 0; const char *ram_via = "none";
+    int error = backing_selfcheck_locked(&ram_dev, &ram_ino, &ram_id_ok, &ram_via);
     g_bk_fd = disk;
     if (error) { close(fd); return; }
     g_ram_fd = fd;
+    g_ram_dev = ram_dev;
+    g_ram_ino = ram_ino;
+    g_ram_id_ok = ram_id_ok;
     g_ram_lo = l->heap_base;
     g_ram_hi = hi;
     boundaries[0] = g_ram_lo;
@@ -451,10 +519,28 @@ int plat_backing_map(void *addr, size_t size, uint32_t plat_prot, uint64_t pgoff
 static int direct_backing(uintptr_t base, size_t size) {
     int fd;
     struct stat st;
+    dev_t expected_dev = 0;
+    ino_t expected_ino = 0;
+    int id_ok = 0;
     pthread_mutex_lock(&g_bk_mu);
-    int single = backing_part(base, size, &fd) == size && fd >= 0 && !fstat(fd, &st);
+    int single = backing_part(base, size, &fd) == size && fd >= 0;
+    if (single) {
+        if (!fstat(fd, &st)) {
+            expected_dev = st.st_dev;
+            expected_ino = st.st_ino;
+            id_ok = 1;
+        } else if (fd == g_ram_fd && g_ram_id_ok) {
+            expected_dev = g_ram_dev;
+            expected_ino = g_ram_ino;
+            id_ok = 1;
+        } else if (fd == g_bk_fd && g_bk_id_ok) {
+            expected_dev = g_bk_dev;
+            expected_ino = g_bk_ino;
+            id_ok = 1;
+        }
+    }
     pthread_mutex_unlock(&g_bk_mu);
-    if (!single) return 0;
+    if (!single || !id_ok) return 0;
     // 脏页跟踪可能已把客体页设成只读，文件身份和偏移不随保护变化。
     FILE *maps = fopen("/proc/self/maps", "re");
     if (!maps) return 0;
@@ -466,7 +552,7 @@ static int direct_backing(uintptr_t base, size_t size) {
         if (sscanf(line, "%lx-%lx %4s %lx %x:%x %lu", &lo, &hi, prot, &off, &maj, &min, &ino) != 7) continue;
         if (hi <= at) continue;
         if (lo > at || prot[0] != 'r' || prot[3] != 's' || lo != off ||
-            ino != st.st_ino || makedev(maj, min) != st.st_dev) break;
+            ino != expected_ino || makedev(maj, min) != expected_dev) break;
         at = hi;
     }
     fclose(maps);

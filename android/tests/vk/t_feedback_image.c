@@ -4,7 +4,7 @@
 // 真实 Vulkan（lavapipe）+ 校验层，像素、计数、时间线三处都按读数核，不靠「没崩」。
 //   同一段、同一个通道里按列画四笔（用裁剪矩形分开列），同一条管线、同一个着色器（存储图像读改写 + 往附件 0 写绿色）：
 //   第 0、2 笔：存储图像 = 附件 A 自己（重叠）→ 必须整笔跳过：A 的这两列留着清屏值，计数 +1
-//   第 1、3 笔：存储图像 = 另一张图 B（不重叠）→ 照常画：A 的这两列是绿色，B 的这两列红通道 +0.25
+//   第 1、3 笔：存储图像分别为 B1、B3 → 照常画：A 的这两列是绿色，B1、B3 仅各自那一列红通道 +0.25
 #include "nvn_backend.h"
 #include "vk_die.h"
 #include "nvn_plat_vk.h"
@@ -105,11 +105,12 @@ int main(int argc, char **argv) {
     nvn_gpu_pipe pipe = NULL;
     GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &err));
 
-    // A：本通道的颜色附件，同时能当存储图像；B：只当存储图像用的另一张图（通道外先清成同一个初值）
+    // A：本通道的颜色附件，同时能当存储图像；B1、B3：两笔合法绘制各自的存储图像。
+    // 裁剪使两笔实际访问不同列，但同步校验按存储图像子资源跟踪。分开两张图，仍在同一通道交替验证拒绝和接受。
     // 混合用例追加附件 C：先绑定会与 C 重叠的采样器，再绑定 A（拒绝）或 B（接受）的存储图像。
-    nvn_gpu_tex img[3] = {0};
-    nvn_gpu_view view[3] = {0};
-    const unsigned nimages = mixed ? 3 : 2;
+    nvn_gpu_tex img[4] = {0};
+    nvn_gpu_view view[4] = {0};
+    const unsigned nimages = mixed ? 4 : 3;
     nvn_gpu_tex_desc td = {0};
     td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4; td.d.depth = td.d.levels = 1;
     td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_SAMPLED;
@@ -126,7 +127,7 @@ int main(int argc, char **argv) {
         REQUIRE(nodes[0] && nodes[1]);
         for (unsigned i = 0; i < 2; i++) nvn_gpu_vk_test_fb_free(nodes[i]);
     }
-    unsigned char sentinel[136];
+    unsigned char sentinel[3 * 64 + 8];
     memset(sentinel, 0xa5, sizeof sentinel);
     nvn_gpu_buf rb = NULL;
     GPU(nvn_gpu_buf_create(sizeof sentinel, NVN_GPU_MEM_SHARED, sentinel, &rb, &err));
@@ -134,7 +135,7 @@ int main(int argc, char **argv) {
     nvn_gpu_cmd cmd = NULL;
     GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
     for (unsigned i = 0; i < nimages; i++) { begin_pass(cmd, view[i], NULL, NVN_GPU_LOAD_CLEAR); nvn_gpu_pass_end(cmd); }
-    begin_pass(cmd, view[0], mixed ? view[2] : NULL, NVN_GPU_LOAD_LOAD);
+    begin_pass(cmd, view[0], mixed ? view[3] : NULL, NVN_GPU_LOAD_LOAD);
     nvn_gpu_set_pipe(cmd, pipe);
     nvn_gpu_draw_args a = {0};
     a.prim = 4; a.count = 3; a.instances = 1;
@@ -144,8 +145,8 @@ int main(int argc, char **argv) {
         dyn.nvp = 1; dyn.vp[0][2] = dyn.vp[0][3] = 4; dyn.vp[0][5] = 1;
         dyn.has_sc = 1; dyn.sc[0] = (int32_t)col; dyn.sc[2] = 1; dyn.sc[3] = 4;
         nvn_gpu_set_dyn(cmd, &dyn);
-        const nvn_gpu_binding image = {.cls=NVN_GPU_RES_IMAGE, .u.view=view[col & 1 ? 1 : 0]};
-        const nvn_gpu_binding binds[] = {{.ent=1, .cls=NVN_GPU_RES_TEX_SAMP, .u.ts={view[2], sampler}}, image};
+        const nvn_gpu_binding image = {.cls=NVN_GPU_RES_IMAGE, .u.view=view[col & 1 ? (col + 1) / 2 : 0]};
+        const nvn_gpu_binding binds[] = {{.ent=1, .cls=NVN_GPU_RES_TEX_SAMP, .u.ts={view[3], sampler}}, image};
         nvn_gpu_bind(cmd, NVN_GPU_SH_FS, mixed ? binds : &image, mixed ? 2 : 1);
         if (mixed && !(col & 1)) {
             uint32_t nodes_before, nodes_after;
@@ -159,8 +160,8 @@ int main(int argc, char **argv) {
         } else nvn_gpu_draw(cmd, &a);
     }
     nvn_gpu_pass_end(cmd);
-    nvn_gpu_copy_tex_buf(cmd, img[0], 0, 0, NULL, rb, 0, 16, 64);
-    nvn_gpu_copy_tex_buf(cmd, img[1], 0, 0, NULL, rb, 64, 16, 64);
+    for (unsigned i = 0; i < 3; i++)
+        nvn_gpu_copy_tex_buf(cmd, img[i], 0, 0, NULL, rb, i * 64, 16, 64);
     for (unsigned i = 0; i < nimages; i++) {
         nvn_gpu_view_release(view[i]);
         nvn_gpu_tex_release(img[i]);
@@ -181,10 +182,11 @@ int main(int argc, char **argv) {
         for (unsigned x = 0; x < 4; x++) {
             const int redrawn = x & 1;   // 奇数列是真画了的
             pixel_bad += redrawn ? px_bad(px, x, y, 0, 255, 0, 255) : px_bad(px, x, y, 64, 0, 0, 255);   // A：画了 = 绿，跳过 = 清屏值
-            pixel_bad += redrawn ? px_bad(px + 64, x, y, 128, 0, 0, 255) : px_bad(px + 64, x, y, 64, 0, 0, 255);   // B：画了 = 红 64→128，没画 = 清屏值
+            pixel_bad += px_bad(px + 64, x, y, x == 1 ? 128 : 64, 0, 0, 255);
+            pixel_bad += px_bad(px + 128, x, y, x == 3 ? 128 : 64, 0, 0, 255);
         }
     unsigned guard_bad = 0;
-    for (unsigned i = 128; i < sizeof sentinel; i++) if (px[i] != 0xa5) guard_bad++;   // 越界哨兵不动
+    for (unsigned i = 3 * 64; i < sizeof sentinel; i++) if (px[i] != 0xa5) guard_bad++;   // 越界哨兵不动
     const unsigned failures = commit_bad + wait_bad + fenced_bad + done_bad + count_bad + pixel_bad + guard_bad + rollback_bad;
     printf("feedback-image dq=%d skips=%llu commit-bad=%u wait-bad=%u fence-failed-bad=%u done-bad=%u count-bad=%u pixel-bad=%u guard-bad=%u\n",
            dq_mode, (unsigned long long)skips, commit_bad, wait_bad, fenced_bad, done_bad, count_bad, pixel_bad, guard_bad);

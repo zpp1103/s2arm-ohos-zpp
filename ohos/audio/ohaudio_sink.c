@@ -17,6 +17,8 @@
 
 _Static_assert(sizeof(struct s2a_ohaudio_stats) == 40, "OHAudioSink.Stats ABI");
 _Static_assert(offsetof(struct s2a_ohaudio_stats, reopens) == 36, "OHAudioSink.Stats ABI");
+// Process-wide output gain shared by every renderer and all games.
+static _Atomic int g_ohos_master_volume_pct = 100;
 struct s2a_ohaudio {
     struct s2a_ohos_pcm_output pcm;
     OH_AudioRenderer *renderer;       // control thread only
@@ -67,6 +69,7 @@ static OH_AudioData_Callback_Result on_data(OH_AudioRenderer *renderer, void *us
     memcpy(&volume, &bits, sizeof volume);
     if (atomic_load(&a->shared_mute)) volume = 0;
     else if (atomic_load(&a->shared_duck)) volume *= 0.2f;
+    volume *= (float)atomic_load_explicit(&g_ohos_master_volume_pct, memory_order_relaxed) / 100.0f;
     s2a_pcm_ring_set_volume(&a->pcm.ring, volume);
     s2a_ohos_pcm_read(&a->pcm, data, (uint32_t)size / a->pcm.ring.frame_bytes);
     atomic_store_explicit(&a->reading, 0, memory_order_release);
@@ -298,6 +301,11 @@ void s2a_ohaudio_set_volume(s2a_ohaudio *a, float volume) {
     if (volume > 1) volume = 1;
     uint32_t bits; memcpy(&bits, &volume, sizeof bits);
     atomic_store_explicit(&a->volume_bits, bits, memory_order_relaxed);
+}
+__attribute__((visibility("default"))) void s2a_ohaudio_set_master_volume(int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    atomic_store_explicit(&g_ohos_master_volume_pct, percent, memory_order_relaxed);
 }
 void s2a_ohaudio_stats(s2a_ohaudio *a, struct s2a_ohaudio_stats *out) {
     if (!out) return;

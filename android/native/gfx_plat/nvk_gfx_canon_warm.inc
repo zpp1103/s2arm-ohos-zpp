@@ -72,8 +72,13 @@ struct nvk_gfx_warm_plan {
     _Atomic size_t heavy_by_cost, heavy_by_size, light_by_cost;   // 收尾读数：按实测判大 / 按大小判大 / 程序大但实测快没限
 };
 
+static int canon_device_lost(void) {
+    int (*const lost)(void) = nvn_gpu_vk_device_lost;
+    return lost ? lost() : 0;
+}
+
 static int canon_stopping(const struct nvk_gfx_warm_plan *plan) {
-    return shader_stopped() || (plan->stopping && plan->stopping(plan->user));
+    return shader_stopped() || canon_device_lost() || (plan->stopping && plan->stopping(plan->user));
 }
 
 static int canon_pair_row(const char *row, size_t length, uint8_t key[2][8]) {

@@ -264,6 +264,7 @@ const void *nvn_dirty_span(const void *a, size_t n) { (void)a; (void)n; return N
 long nvn_dirty_page_gens(const void *s, const void *a, size_t l, uint64_t *g, size_t n) { (void)s; (void)a; (void)l; (void)g; (void)n; return -1; }
 const p_set_rt *rp_pass_target(void) { return &target; }
 int rp_pass_slot_attached(int i) { return i == 0; }
+uint32_t rp_pass_color_format(const p_set_rt *rt, int i) { return (uint32_t)(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : rt->color[i]->d.format); }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = 32; *h = 4; }
 void rp_pass_noatt_size(uint32_t *w, uint32_t *h) { *w = 32; *h = 4; }
 void rp_pass_note_draw(int d) { (void)d; }

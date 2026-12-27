@@ -117,6 +117,15 @@ void s2a_log_text(const char *line) __attribute__((weak));
 enum { SF_MAX_LINES = 120 };
 #define SF_SLOW_NS 100000000ull
 static struct { uint64_t cpu, wait_ns, wait_n, be[NVN_SF_N]; pthread_t tid; int have; unsigned lines; } g_sf;
+// 同一个 pthread_t 的线程 CPU 计数也可能回退。回退或缺样时两项都保持「-」。
+static int sf_cpu_comparable(uint64_t prev, uint64_t cpu, int same_thread) {
+    return prev && cpu >= prev && same_thread;
+}
+#ifdef S2A_TEST_BIND_DQ_HEADROOM
+int rp_present_test_cpu_comparable(uint64_t prev, uint64_t cpu, int same_thread) {
+    return sf_cpu_comparable(prev, cpu, same_thread);
+}
+#endif
 static void slowframe_note(uint64_t gap, uint64_t ex, uint64_t draws, uint64_t subs, uint64_t acquire_ns, uint64_t present_ns) {
     uint64_t cpu = tc_thread_cpu_ns(), wns = 0, wn = 0, be[NVN_SF_N] = {0};
     rp_wait_totals(&wns, &wn);
@@ -128,7 +137,7 @@ static void slowframe_note(uint64_t gap, uint64_t ex, uint64_t draws, uint64_t s
             snprintf(b, sizeof b, "慢帧：本局已打满 %d 行，之后的慢帧不再逐帧打（帧率行照旧）", SF_MAX_LINES);
         } else {
             // 上屏线程换了（极少）就没有可比的线程 CPU 时钟，两项写「-」
-            const int same = cpu && g_sf.cpu && pthread_equal(self, g_sf.tid);
+            const int same = sf_cpu_comparable(g_sf.cpu, cpu, pthread_equal(self, g_sf.tid));
             char on[24] = "-", off[24] = "-";
             if (same) {
                 const uint64_t c = cpu - g_sf.cpu;
@@ -414,7 +423,7 @@ static void tex_fold_log_window(void) {
     nvn_plat_log(NVN_PLAT_LOG_INFO, "tex-clear-fold", line);
 }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 #endif
 // B′ GL 直通的外部图（rp_present_external）：源不是回放核心的贴图，而是后端导入的平台原生缓冲视图；同步 fd 交给后端合成段
@@ -458,7 +467,7 @@ static uint64_t present_front(const tex_t *t, struct rp_ext_src *x, double perio
     //   宿主页面每 250 毫秒取一次上屏计数（rp_present_stats 要 g_pmu）就卡住，整个 ArkTS 主线程冻在等待前那一帧：
     //   加载页不动、「先开始玩」点不了（11-30 真机：首帧前等 11.7 秒，进度条从 +3 到 +17 秒一动不动）
     if (nvk_warm_gate_wait) nvk_warm_gate_wait();
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
     static _Thread_local int t_pres_qos_set;
     if (!t_pres_qos_set) { t_pres_qos_set = 1; if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(-4); }
 #endif

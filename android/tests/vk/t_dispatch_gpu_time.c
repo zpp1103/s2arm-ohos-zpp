@@ -6,7 +6,8 @@
 //   第 0–398 段：派发 4x1x1 两次、8x2x1 一次；第 399 段：派发 2x1x1 130 次（超过单段上限 128，多出的 2 次不计时、不越界）
 //   → 400 段一行：共 399×3 + 128 = 1325 次；按尺寸合计 4x1x1 = 798 次、8x2x1 = 399 次、2x1x1 = 128 次；总毫秒 > 0
 // 模式（argv[2]）：on = 开 GPUTIME，按上面验；off = nvk_diag 0：不出这一行、照样跑完
-// argv: <shader_dir> <on|off> <dq: 0|1>
+// segment = 只计段首尾，仍须完整统计 400 段，不能出现派发明细。
+// argv: <shader_dir> <on|segment|off> <dq: 0|1>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@
 #include "nvn_diag.h"
 
 enum { SEGS = 400, LAST_N = 130, SEG_CAP = 128 };
-static int g_on, g_dq_on;
+static int g_on, g_dq_on, g_segment_only, segment_lines;
 static int lines;
 static char g_line[2048];
 
@@ -31,11 +32,13 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_pipe_cache")) return 0;
     if (!strcmp(name, "nvk_diag")) return g_on ? NVN_DIAG_GPUTIME : 0;
+    if (!strcmp(name, "nvk_diag_ts_detail") && g_segment_only) return 0;
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
+    if (text && strstr(text, "GPU 时间：400 段，")) segment_lines++;
     if (cls && text && strstr(text, "GPU 时间（按计算派发")) { lines++; snprintf(g_line, sizeof g_line, "%s", text); printf("[%s] %s\n", cls, text); }
 }
 
@@ -76,9 +79,10 @@ static unsigned count_dims(const char *line, const char *dims) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|off> <dq>\n", argv[0]); return 2; }
+    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|segment|off> <dq>\n", argv[0]); return 2; }
     const char *sdir = argv[1], *mode = argv[2];
-    if (!strcmp(mode, "on")) g_on = 1; else if (strcmp(mode, "off")) return 2;
+    g_segment_only = !strcmp(mode, "segment");
+    if (!strcmp(mode, "on") || g_segment_only) g_on = 1; else if (strcmp(mode, "off")) return 2;
     g_dq_on = atoi(argv[3]) != 0;
 
     char cp[512]; snprintf(cp, sizeof cp, "%s/comp.comp.spv", sdir);
@@ -113,11 +117,14 @@ int main(int argc, char **argv) {
         nvn_gpu_set_pipe(cmd, pipe);
         nvn_gpu_binding b = {0}; b.cls = NVN_GPU_RES_SSBO; b.u.b.buf = buf; b.u.b.len = sizeof zero;
         nvn_gpu_bind(cmd, NVN_GPU_SH_CS, &b, 1);
-        if (s < SEGS - 1) {
-            nvn_gpu_dispatch(cmd, pipe, 4, 1, 1, NULL, 0);
-            nvn_gpu_dispatch(cmd, pipe, 8, 2, 1, NULL, 0);
-            nvn_gpu_dispatch(cmd, pipe, 4, 1, 1, NULL, 0);
-        } else for (int i = 0; i < LAST_N; i++) nvn_gpu_dispatch(cmd, pipe, 2, 1, 1, NULL, 0);
+        const int last = s == SEGS - 1;
+        for (int i = 0; i < (last ? LAST_N : 3); i++) {
+            // 每次派发覆盖同一 SSBO。时间戳不提供写后写同步。
+            if (i) nvn_gpu_barrier(cmd, NVN_BARRIER_INVALIDATE_SHADER_BIT);
+            if (last) nvn_gpu_dispatch(cmd, pipe, 2, 1, 1, NULL, 0);
+            else if (i == 1) nvn_gpu_dispatch(cmd, pipe, 8, 2, 1, NULL, 0);
+            else nvn_gpu_dispatch(cmd, pipe, 4, 1, 1, NULL, 0);
+        }
         GPU(nvn_gpu_cmd_commit(cmd, ++signal, on_done, NULL, &err));
         GPU(nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &err));
     }
@@ -130,11 +137,13 @@ int main(int argc, char **argv) {
 
     int ok = got[0] == 1 && got[63] == 64;   // 派发真跑了（comp.comp 写 v[i] = i + 1）
     if (!ok) fprintf(stderr, "【红】计算派发没写出结果：v[0]=%u v[63]=%u（期望 1 / 64）\n", got[0], got[63]);
-    if (!g_on) {
-        const int off_ok = lines == 0;
-        if (!off_ok) fprintf(stderr, "【红】nvk_diag 关着却出了 %d 行按计算派发的读数\n", lines);
-        ok &= off_ok;
-        printf("dispatch-gpu-time mode=off dq=%d lines=%d %s\n", g_dq_on, lines, ok ? "ok" : "FAIL");
+    if (segment_lines != g_on) {
+        fprintf(stderr, "【红】%s 段首尾统计 %d 行（期望 %d 行）\n", mode, segment_lines, g_on);
+        ok = 0;
+    }
+    if (!g_on || g_segment_only) {
+        ok &= lines == 0;
+        printf("dispatch-gpu-time mode=%s dq=%d lines=%d segment_lines=%d %s\n", mode, g_dq_on, lines, segment_lines, ok ? "ok" : "FAIL");
         return ok ? 0 : 1;
     }
     const unsigned expect_total = (SEGS - 1) * 3 + SEG_CAP, e4 = (SEGS - 1) * 2, e8 = SEGS - 1, e2 = SEG_CAP;

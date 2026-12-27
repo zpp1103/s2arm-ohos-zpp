@@ -49,6 +49,7 @@ int rp_pass_begin(nvn_gpu_cmd c) {   // 替身：颜色 0 = 目标，按 LOAD �
     nvn_gpu_pass_begin(c, &p); g_open = 1; return 1;
 }
 int rp_pass_slot_attached(int i) { return i == 0 && g_open; }
+uint32_t rp_pass_color_format(const p_set_rt *rt, int i) { return (uint32_t)(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : rt->color[i]->d.format); }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = TW; *h = TH; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）

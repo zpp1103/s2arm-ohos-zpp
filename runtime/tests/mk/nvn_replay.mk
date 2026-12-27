@@ -152,14 +152,15 @@ native-test-replay_dirty_log_serial_skip:
 	timeout 30 $(BUILD)/tests/t_replay_dirty_log_serial_skip --dirty-log-serial-skip
 TEST_TARGETS += native-test-replay_dirty_log_serial_skip
 
-# 交段笔数缺省（rp_exec.c rp_split_draws）：编译期断言，非安卓 300 / 安卓 64；期望写反必须编不过
+# 交段笔数缺省（rp_exec.c rp_split_draws）：编译期断言，安卓 64 / 其余 300，鸿蒙空闲通道内 64；期望写反必须编不过
 .PHONY: native-test-split_default
 native-test-split_default:
 	@sd='-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -I$(NVN_REPLAY_DIR) -fsyntax-only graphics/nvn/tests/t_split_default.c'; \
-	  $(CC) $$sd -DT_EXPECT_SPLIT=300 && $(CC) $$sd -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_SPLIT=64 || { echo '【红】交段笔数缺省：非安卓应为 300、安卓应为 64'; exit 1; }; \
+	  $(CC) $$sd -DT_EXPECT_SPLIT=300 && $(CC) $$sd -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_SPLIT=64 && $(CC) $$sd -D__OHOS__ -DT_EXPECT_SPLIT=300 || { echo '【红】交段笔数缺省：安卓应为 64，其余 300，鸿蒙空闲通道内 64'; exit 1; }; \
 	  echo '【负对照开始】交段笔数缺省期望写反'; \
 	  if $(CC) $$sd -DT_EXPECT_SPLIT=64 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 64 也编过了'; exit 1; fi; \
-	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_split_default：交段笔数缺省 非安卓 300 / 安卓 64'
+	  if $(CC) $$sd -D__OHOS__ -DT_EXPECT_SPLIT=64 2>/dev/null; then echo '【红】负对照没红：鸿蒙期望写成 64 也编过了'; exit 1; fi; \
+	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_split_default：交段笔数缺省 安卓 64 / 其余 300，鸿蒙空闲通道内 64'
 TEST_TARGETS += native-test-split_default
 
 # nvk_sync_lag 缺省（nvk_sync_lag.h NVK_SYNC_LAG_DEFAULT）：编译期断言非安卓 1 / 安卓 1，

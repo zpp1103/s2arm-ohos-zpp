@@ -446,6 +446,7 @@ void rp_pass_note_draw(int note);   // 一笔绘制进了当前通道（RP_NOTE_
 void rp_pass_ds_next(nvn_gpu_cmd c, int access);   // RP_NOTE_DS：下一笔需要深度模板附件；RP_NOTE_DEPTH_WRITE：这笔启用深度测试和写入
 int rp_pass_ds_attached(void);   // 当前通道挂着逻辑目标里的深度模板（nvk_ds_none 摘掉时为 0）：取管线的深度 / 模板格式跟着它
 void rp_pass_fs_next(int cand, uint32_t color_write_mask);   // 诊断 nvk_diag_fs_dontcare：下一次开通道的那一笔像全屏一笔
+uint32_t rp_pass_color_format(const p_set_rt *rt, int i);   // 非空槽实际挂接的格式，含转换影子
 int rp_pass_slot_attached(int i);   // 当前目标的颜色槽 i 真的挂了附件（有图，且不是重复挂的同一张）：管线描述按它给格式
 // 首遇推演（rp_draw.c rp_peek.inc）的通道推演态：目标与开着的通道都是推出来的，不碰回放的通道（rp_pass.c 末尾）。
 struct rp_pass_peek { p_set_rt rt_buf; const p_set_rt *rt; int open; uint8_t colors, ds_none, pk_ds, shape_ok; uint32_t shape_c[8], shape_d, shape_s, shape_smp; };

@@ -109,6 +109,7 @@ int rp_tex_debug_state(uint64_t s) { (void)s; return 0; }
 nvn_gpu_tex rp_tex_backend_by_serial(uint64_t s) { (void)s; return NULL; }
 const p_set_rt *rp_pass_target(void) { return pass_mode == 1 ? &target_depth : &target_color; }
 int rp_pass_slot_attached(int i) { return pass_mode != 1 && i == 0; }
+uint32_t rp_pass_color_format(const p_set_rt *rt, int i) { return (uint32_t)(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : rt->color[i]->d.format); }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = *h = 4; }
 void rp_pass_noatt_size(uint32_t *w, uint32_t *h) { *w = *h = 4; }   // 只有深度的通道没有颜色槽：帧缓冲按 4×4
 void rp_pass_note_draw(int d) { (void)d; }

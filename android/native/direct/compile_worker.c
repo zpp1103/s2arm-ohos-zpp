@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
 #include <sched.h>
 #include <unistd.h>
 #endif
@@ -352,7 +352,7 @@ unsigned s2a_compile_worker_capacity_slots(const unsigned *caps, size_t count) {
 }
 
 unsigned s2a_compile_worker_recommended_slots(void) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     // 按整机 CPU 拓扑数，不按调用线程的亲和掩码：调用方常是被容量策略收窄过的角色线程（12-16 vivo 推演从收窄到 2,3,4,5 的线程发起，
     //   四核同容量「分不出档」给 1 槽）。新线程落在哪些核由容量策略的重排负责，这里只定条数。
     const long conf = sysconf(_SC_NPROCESSORS_CONF);

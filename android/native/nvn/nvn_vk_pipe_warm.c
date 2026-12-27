@@ -1076,6 +1076,21 @@ int nvk_pipe_warm_load(void) {
     size_t bytes = 0;
     int capture = nvk_warm_capture_enabled();
     int enoent = capture;
+    // 调试开关（缺省关）：只删本游戏的管线暖清单及同目录兼容旧名，随后自然 enoent 进随包种子路径。
+    if (!capture && nvn_plat_flag("nvk_clear_warm_cache", 0)) {
+        int removed = 0, gone = 0, failed = 0;
+        if (unlink(path) == 0) removed++;
+        else if (errno == ENOENT) gone++;
+        else failed++;
+        const char *slash = strrchr(path, '/');
+        char legacy[sizeof g.path + 64];
+        if (slash && snprintf(legacy, sizeof legacy, "%.*s/pipes-v2-%u.bin", (int)(slash - path), path, (unsigned)NVK_PW_DESC_BYTES) < (int)sizeof legacy) {
+            if (unlink(legacy) == 0) removed++;
+            else if (errno == ENOENT) gone++;
+            else failed++;
+        }
+        pw_log(0, "nvk_clear_warm_cache=1：本机管线暖清单 已删 %d，无需删除 %d，删除失败 %d（随后走随包种子）", removed, gone, failed);
+    }
     if (!capture && pw_read_compatible(path, 0, &buf, &bytes, &enoent) != 0) {
         pw_log(1, "管线预热清单读失败：%s", path);
         return -1;   // 读不动：让预热线程稍后重试，不把「读失败」当「清单是空的」
@@ -1324,4 +1339,3 @@ void nvk_pipe_warm_diag_flush(void) {
     pthread_mutex_unlock(&g.mu);
     pw_dg_out_run(&o);
 }
-

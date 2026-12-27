@@ -263,19 +263,32 @@ static int feedback_make(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
     }
     xfer_images_begin(c, s, t, 0);
     if (!rc_is(c->sticky, NVN_GPU_OK)) { if (fresh) nvn_gpu_tex_release(t); return 0; }
-    for (uint32_t lv = v->base_level; lv < v->base_level + v->levels; lv++) {
-        // 3D 图像的 arrayLayer 必须为 0；范围位于 z，保留整级的全部切片。
-        const int image3d = s->target == NVN_TEXTURE_TARGET_3D;
-        uint32_t w = s->w >> lv, h = s->h >> lv, z = image3d ? s->depth >> lv : 1;
-        for (VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT; aspect <= VK_IMAGE_ASPECT_STENCIL_BIT; aspect <<= 1) {
-            if (!(v->aspect & aspect)) continue; // Vulkan 拷贝的每条 region 只能指定一个面
-            VkImageCopy copy = {0};
-            copy.srcSubresource = (VkImageSubresourceLayers){aspect, lv, image3d ? 0 : v->base_layer, image3d ? 1 : v->layers};
-            copy.dstSubresource = copy.srcSubresource;
-            copy.extent = (VkExtent3D){w ? w : 1, h ? h : 1, z ? z : 1};
-            vkCmdCopyImage(c->cb, s->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                          t->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &copy);
-            if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[1], 1, __ATOMIC_RELAXED);
+    {
+        const uint32_t end_lv = v->base_level + v->levels;
+        uint32_t lv = v->base_level;
+        VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        while (lv < end_lv) {
+            VkImageCopy regions[32];
+            uint32_t nreg = 0;
+            while (lv < end_lv && nreg < 32) {
+                // 3D 图像的 arrayLayer 必须为 0；范围位于 z，保留整级的全部切片。
+                const int image3d = s->target == NVN_TEXTURE_TARGET_3D;
+                uint32_t w = s->w >> lv, h = s->h >> lv, z = image3d ? s->depth >> lv : 1;
+                if (v->aspect & aspect) { // Vulkan 拷贝的每条 region 只能指定一个面
+                    VkImageCopy *copy = &regions[nreg++];
+                    memset(copy, 0, sizeof *copy);
+                    copy->srcSubresource = (VkImageSubresourceLayers){aspect, lv, image3d ? 0 : v->base_layer, image3d ? 1 : v->layers};
+                    copy->dstSubresource = copy->srcSubresource;
+                    copy->extent = (VkExtent3D){w ? w : 1, h ? h : 1, z ? z : 1};
+                }
+                if (aspect < VK_IMAGE_ASPECT_STENCIL_BIT) aspect <<= 1;
+                else { aspect = VK_IMAGE_ASPECT_COLOR_BIT; lv++; }
+            }
+            if (nreg) {
+                vkCmdCopyImage(c->cb, s->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                               t->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), nreg, regions);
+                if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[1], 1, __ATOMIC_RELAXED);
+            }
         }
     }
     pd_stamp(c, t);

@@ -127,10 +127,17 @@ static uint64_t now_ns(void) {
 
 static int g_supported = 1, g_warm = 1, g_open_calls, g_marker_calls;
 static _Atomic int g_flag_workers = 2;
+static _Atomic int g_flag_canon_workers = 0;
 static _Atomic int g_flag_budget_kb = 0;
+static _Atomic int g_device_lost = 0;
+int nvn_gpu_vk_device_lost(void) { return atomic_load(&g_device_lost) != 0; }
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_gpl_warm")) return g_warm;
     if (!strcmp(name, "nvk_gpl_warm_workers")) return atomic_load(&g_flag_workers);
+    if (!strcmp(name, "nvk_canon_warm_workers")) {
+        int v = atomic_load(&g_flag_canon_workers);
+        return v ? v : dflt;
+    }
     if (!strcmp(name, "nvk_gpl_warm_blob_budget_kb")) return atomic_load(&g_flag_budget_kb);
     return dflt;
 }
@@ -738,6 +745,39 @@ int main(void) {
     nvk_gpl_warm_stop();
     assert(!atomic_load(&g_canon_built) && !nvk_shader_inflight());
     printf("PASS Test 8 (canon refused while a GPL pool exists)\n");
+
+    // ---- Test 9 (device-lost early stop): 设备丢失后规范配方预热立即早停，不空跑剩余份且报 stop_reason=device_lost ----
+    canon_reset(5000);
+    atomic_store(&g_device_lost, 0);
+    seq = atomic_load(&g_summary_seq);
+    assert(nvk_gpl_warm_canon(&g_canon_plan, CANON_N, NULL, NULL) == 1);
+    for (int i = 0; i < 2000 && atomic_load(&g_canon_built) < 2; i++) usleep(1000);
+    atomic_store(&g_device_lost, 1);
+    wait_workers_done(seq);
+    assert(nvk_gpl_warm_canon_poll(&done) == 1 && done >= 2 && done < CANON_N);
+    assert(summary_has("stop_reason=device_lost"));
+    nvk_gpl_warm_stop();
+    atomic_store(&g_device_lost, 0);
+    assert(!nvk_shader_inflight());
+    printf("PASS Test 9 (canon device-lost early stop: done=%zu of %d)\n", done, CANON_N);
+
+    // ---- Test 10 (canon workers cap override): nvk_canon_warm_workers 严格封顶并发路数 ----
+    for (int cap_req = 1; cap_req <= 2; ++cap_req) {
+        canon_reset(2000);
+        atomic_store(&g_flag_canon_workers, cap_req);
+        seq = atomic_load(&g_summary_seq);
+        assert(nvk_gpl_warm_canon(&g_canon_plan, CANON_N, NULL, NULL) == 1);
+        const int want_w = cap_req > g_gplw->cap_w ? g_gplw->cap_w : cap_req;
+        assert(g_gplw->workers_max == want_w && g_gplw->workers_spawned == want_w);
+        wait_workers_done(seq);
+        assert(nvk_gpl_warm_canon_poll(&done) == 1 && done == CANON_N);
+        assert(atomic_load(&g_canon_peak) <= want_w);
+        nvk_gpl_warm_stop();
+        assert(!nvk_shader_inflight());
+    }
+    atomic_store(&g_flag_canon_workers, 0);
+    printf("PASS Test 10 (canon workers cap override 1 & 2)\n");
+
     test_eff_pool(EFF_TRANSIENT);
     test_eff_pool(EFF_LOCKED);
     test_eff_pool(EFF_DEMAND);

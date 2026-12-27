@@ -18,17 +18,32 @@ static struct nvn_gpu_cmd_s cmd[5];
 static struct s2a_vk_device dev;
 static struct nvn_gpu_pipe_s pipe_cs;
 static struct nvn_gpu_shader_s shader;
-static unsigned calls, failures, reports, rows;
-enum { SUBMIT_LOSS, FENCE_LOSS, ENQUEUE_DURING_CALL };
+static unsigned calls, failures, reports, rows, segments;
+enum { SUBMIT_LOSS, FENCE_LOSS, ENQUEUE_DURING_CALL, EMPTY_SUBMIT };
 static int scenario;
 
 int nvn_plat_flag(const char *name, int fallback) { return fallback; }
 void nvn_plat_log(int level, const char *cls, const char *line) {
     if (strstr(line, "device-lost first ")) {
-        const char *scope = scenario == SUBMIT_LOSS ? "accepted_unretired=0 submit_uncertain=1 " : "accepted_unretired=2 submit_uncertain=1 ";
+        const char *scope = (scenario == SUBMIT_LOSS || scenario == EMPTY_SUBMIT) ? "accepted_unretired=0 submit_uncertain=1 " : "accepted_unretired=2 submit_uncertain=1 ";
         reports++;
         if (!strstr(line, scope)) { fprintf(stderr, "FAIL: expected %s got %s\n", scope, line); failures++; }
+    } else if (strstr(line, "device-lost segment ")) {
+        static const char *const expected[] = {
+            "role=observed signal=1 ", "role=inflight signal=2 ", "role=submit-uncertain signal=3 ",
+            "role=retired signal=42 "
+        };
+        unsigned i = 0;
+        while (i < 4 && !strstr(line, expected[i])) i++;
+        const char *detail = i == 2 && scenario == EMPTY_SUBMIT ? "cmd=1 rows=0 truncated=0" :
+                             i == 3 ? "cmd=1 rows=1 truncated=1" : "cmd=1 rows=1 truncated=0";
+        if (i == 4 || (segments & (1u << i)) || !strstr(line, detail)) {
+            fprintf(stderr, "FAIL: unexpected or duplicate segment %s\n", line);
+            failures++;
+        }
+        segments |= 1u << i;
     } else if (strstr(line, "device-lost candidate ")) {
+        if (scenario == EMPTY_SUBMIT && strstr(line, "role=retired signal=42 ")) return;
         static const char *const expected[] = {
             "role=observed signal=1 ", "role=inflight signal=2 ", "role=submit-uncertain signal=3 "
         };
@@ -73,7 +88,7 @@ int main(void) {
         const int fence_loss = scenario != SUBMIT_LOSS;
         g.loss_reported = 0;
         g_asub_fail = 0;
-        calls = reports = rows = 0;
+        calls = reports = rows = segments = 0;
         g.active_segment = &seg[fence_loss ? 1 : 3];
         g.qhead = &seg[fence_loss ? 2 : 4];
         g.qtail = scenario == ENQUEUE_DURING_CALL ? &seg[2] : &seg[4];
@@ -87,12 +102,49 @@ int main(void) {
         asub_exec(&seg[3], NULL);
         asub_exec(&seg[4], NULL);  // 前驱失败，录制线程没有向驱动提交第 4 段
         device_loss_report(&g, &seg[3], LOSS_SUBMIT_UNCERTAIN);
-        if (calls != (fence_loss ? 3u : 1u) || reports != 1 || rows != (fence_loss ? 7u : 4u)) {
-            fprintf(stderr, "FAIL: scenario=%d driver calls=%u reports=%u mask=%#x\n", scenario, calls, reports, rows);
+        if (calls != (fence_loss ? 3u : 1u) || reports != 1 || segments != rows || rows != (fence_loss ? 7u : 4u)) {
+            fprintf(stderr, "FAIL: scenario=%d driver calls=%u reports=%u mask=%#x segments=%#x\n",
+                    scenario, calls, reports, rows, segments);
             failures++;
         }
     }
+    // 读档失败时初报 signal 可没有程序行，前一段则已退役且有截断。
+    g.loss_reported = g_asub_fail = 0;
+    g.active_segment = g.qhead = g.qtail = NULL;
+    atomic_store(&g.submitting, NULL);
+    reports = segments = rows = 0;
+    scenario = EMPTY_SUBMIT;
+    seg[1].signal = 42;
+    cmd[1].loss_programs_truncated = 1;
+    loss_retire_locked(&g, &seg[1]);
+    cmd[3].loss_nprograms = 0;
+    device_loss_report(&g, &seg[3], LOSS_SUBMIT_UNCERTAIN);
+    if (reports != 1 || segments != 12 || rows) {
+        fprintf(stderr, "FAIL: empty trigger reports=%u segments=%#x rows=%#x\n", reports, segments, rows);
+        failures++;
+    }
+    // 和程序行分开限制段数。无命令对象、行容量耗尽、段容量耗尽分别计数。
+    struct loss_snapshot snap = {0};
+    struct vk_segment empty = {.signal = 99};
+    loss_capture(&snap, &empty, LOSS_INFLIGHT);
+    if (snap.nsegments != 1 || snap.segments[0].cmd || snap.segments[0].rows ||
+        snap.segments[0].signal != 99 || snap.segments[0].truncated) {
+        fprintf(stderr, "FAIL: segment without command was lost or misclassified\n");
+        failures++;
+    }
+    snap.nitems = LOSS_SNAPSHOT_STAGES;
+    loss_capture(&snap, &seg[2], LOSS_OBSERVED);
+    if (snap.nsegments != 2 || !snap.segments[1].cmd || !snap.segments[1].truncated ||
+        snap.segments[1].rows || !snap.truncated_log) {
+        fprintf(stderr, "FAIL: row capacity must mark the affected segment\n");
+        failures++;
+    }
+    for (int i = 0; i < LOSS_SEGMENT_LIMIT; i++) loss_capture(&snap, &empty, LOSS_INFLIGHT);
+    if (snap.nsegments != LOSS_SEGMENT_LIMIT || snap.omitted != 2 || snap.accepted != LOSS_SEGMENT_LIMIT + 2) {
+        fprintf(stderr, "FAIL: segment omission must preserve accepted count\n");
+        failures++;
+    }
     free(g.submitted);
-    printf("async device-lost candidates: scenarios=3 failures=%u\n", failures);
+    printf("async device-lost candidates: scenarios=4 failures=%u\n", failures);
     return failures != 0;
 }

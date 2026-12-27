@@ -41,7 +41,7 @@ def main():
         "bash", "-c", '. android/tools/ndk_toolchain.sh; ndk=$(s2a_ndk_resolve) && '
         'tag=$(s2a_ndk_prebuilt_tag "$ndk") && printf "%s" "$ndk/toolchains/llvm/prebuilt/$tag/sysroot/usr/include"'],
         cwd=ROOT, text=True)
-    flags = [os.environ.get("CC", "cc"), "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-pthread",
+    flags = [os.environ.get("CC", "cc"), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O1", "-g", "-pthread",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-fno-omit-frame-pointer",
              "-ffunction-sections", "-fdata-sections", "-DS2A_ANDROID_VK_BACKEND_NVN_VK=1",
              *("-I" + d for d in INCLUDES), "-idirafter", headers,

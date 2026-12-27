@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 逐计算派发 GPU 时间（#2774，nvk_diag 的 GPUTIME 位）：真后端每次 vkCmdDispatch 前后打时间戳，每 400 段按派发归拢出一行读数。
-#   lavapipe + VVL + SyncVal，DQ=0/1：on 按 t_dispatch_gpu_time.c 头注释的手算次数验；off（nvk_diag 0）不出这一行。
+#   lavapipe + VVL + SyncVal，DQ=0/1：on 按手算次数验，segment 只出段首尾统计，off 两种统计都不出。
 #   负对照：后端去掉「记一次派发后计数加一」（c->ntsd++），同一夹具按 on 验收必须报红。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
@@ -50,7 +50,7 @@ SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 
 for dq in 0 1; do
-    for mode in on off; do
+    for mode in on segment off; do
         log="$out/${mode}-dq${dq}.log"
         timeout 120 "$out/test" "$out/shaders" "$mode" "$dq" > "$log" 2>&1 || { cat "$log"; exit 1; }
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi

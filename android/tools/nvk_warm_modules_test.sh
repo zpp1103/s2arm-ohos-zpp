@@ -18,6 +18,14 @@ ident_srcs="$android/../runtime/src/s2a_sha256.c $android/native/direct/input_id
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include" -I "$repo/graphics/nvn/gfx/tex" \
   -o "$tmp/t_prog" "$android/tests/nvn_vk_prog_warm_test.c" "$android/native/nvn/nvn_vk_prog_warm.c" $ident_srcs
 "$tmp/t_prog"
+# 预热退让开关的纯 C 压力窗口：100 ms 内活跃 / 超时衰减、backoff_ms=0 旁路、压力置位退让 / 清位恢复
+"$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -D_GNU_SOURCE -I "$android/native/nvn" \
+  -o "$tmp/t_warm_backoff" "$android/tests/nvk_warm_backoff_test.c"
+"$tmp/t_warm_backoff"
+# 同一单测以 -D__OHOS__ 再编一遍：验证 OHOS 平台缺省退让值为 20（非 OHOS 为 0）
+"$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -D_GNU_SOURCE -D__OHOS__ -I "$android/native/nvn" \
+  -o "$tmp/t_warm_backoff_ohos" "$android/tests/nvk_warm_backoff_test.c"
+"$tmp/t_warm_backoff_ohos"
 # 程序清单的身份索引（find_locked / ix_*，11-26）：与参照模型逐步对拍 2 万次 note、600 万次 contains
 "$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE \
   -I "$android/native" -I "$android/native/nvn" -I "$android/native/direct" -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn/include" \

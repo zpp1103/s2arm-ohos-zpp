@@ -171,9 +171,11 @@ static void case_disjoint_2d_array(const char *dir, int mode) {
         nvn_gpu_copy_tex_buf(cmd, tarr, 0, (uint32_t)i, NULL, rbarr[i], 0, PO_W * 4, PO_W * PO_H * 4);
     }
     nvn_gpu_err err = {0};
+    // disjoint 在同一进程里开两次后端，回调计数跨局累加。等本次提交完成后才能读回。
+    const int base = atomic_load(&g_ndone);
     CHECK(OK(nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &err)), "disjoint commit: %s", err.why);
-    wait_done(1);
-    CHECK(g_done[0].code == NVN_GPU_OK, "disjoint done: %d", g_done[0].code);
+    wait_done(base + 1);
+    CHECK(g_done[base].code == NVN_GPU_OK, "disjoint done: %d", g_done[base].code);
     for (int i = 0; i < 4; i++) {
         check_rgba8(buf_cpu(rb2d[i]), PO_W * PO_H, exp[i], "2d");
         check_rgba8(buf_cpu(rbarr[i]), PO_W * PO_H, exp[4 + i], "2d_array");

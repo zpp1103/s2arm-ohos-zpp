@@ -166,6 +166,9 @@ static void diag_guest_fast(uint64_t fence, uint64_t begin_ns, uint64_t ns, int 
 static void diag_open(void) {
     g_nvn_diag = (uint32_t)nvn_plat_flag("nvk_diag", 0) & NVN_DIAG_ALL;
     g_draw_tm = diag_on(NVN_DIAG_GPUTIME);
+    g_diag_ts_detail = g_draw_tm && nvn_plat_flag("nvk_diag_ts_detail", 1) != 0;
+    if (g_draw_tm && !g_diag_ts_detail)
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", "诊断时间戳只计段首尾（nvk_diag_ts_detail=0），不计逐通道与计算派发");
     nvn_vk_diag_hooks = (struct nvn_gpu_diag_hooks){
         .land_span = diag_on(NVN_DIAG_LAND) ? diag_land_span : NULL,
         .guest_fast = diag_on(NVN_DIAG_SYNC) ? diag_guest_fast : NULL,

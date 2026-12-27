@@ -39,6 +39,10 @@ void s2a_hud_frame(void) {
 }
 // S2A_THREAD_DUMP_FRAME=<帧号>（诊断，缺省关）：上屏到这一帧时打一次全线程表——正常局也在停住局出事的同一帧附近留一张表，两边比第一处不同
 static uint64_t dump_frame(void) { static long long v = -1; if (v < 0) { const char *e = getenv("S2A_THREAD_DUMP_FRAME"); v = e && *e ? atoll(e) : 0; } return (uint64_t)v; }
+// 看门线程表与图形等待现场改弱直引：OHOS 以 RTLD_LOCAL 装载 libS2AEngine.so，
+// dlsym(RTLD_DEFAULT, ...) 找不到同库里的 s2a_thread_dump / s2a_direct_wait_dump。
+extern void s2a_thread_dump(void) __attribute__((weak));
+extern void s2a_direct_wait_dump(void) __attribute__((weak));
 static int stall_s(void); static void *stall_watch(void *a); static int short_ms(void); static void *short_watch(void *a);   // 出图停住看门，定义在文件后部
 // 看门线程起不起、做什么（审计 P1-191）：停帧救场（帧率补丁把画面停住时当场关补丁、记下次也关、横幅告诉玩家，cpatch.c）是给玩家的，原先整条线程只在开发设施开着时起，
 //   玩家包（Info.plist S2ADevFacilities=0）救场走不到，补丁停住画面就一直停着。现在：开发设施开 + S2A_STALL_DUMP_S > 0 → 2 = 全套（救场 + 提示 + 打现场 + 退出）；
@@ -81,7 +85,7 @@ void s2a_frame_presented(void) { s2a_wg_frame(atomic_load_explicit(&g_nominal_fp
     if (!f && !g_stall_started) { int m = s2a_ap_stall_mode(1, stall_s());   // 11-17 拆开：停住现场只在真停住时打、只进日志（一局至多 3 次），归「诊断读数」玩家包也开；S2A_STALL_DUMP_S=0 关
         if (m) { g_stall_rescue_only = m == 1; atomic_store(&g_stall_stop, 0); if (!pthread_create(&g_stall_thread, NULL, stall_watch, NULL)) g_stall_started = 1; } }
     if (!f && !g_short_started && short_ms() > 0) { atomic_store(&g_short_stop, 0); if (!pthread_create(&g_short_thread, NULL, short_watch, NULL)) g_short_started = 1; }
-    if (dump_frame() && f + 1 == dump_frame()) { void (*td)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_thread_dump");   // 线程表在 thread.c；只链 ap_host 的单测里取不到就不打
+    if (dump_frame() && f + 1 == dump_frame()) { void (*td)(void) = s2a_thread_dump;   // 弱直引（见下方说明，适配 OHOS RTLD_LOCAL）；只链 ap_host 的单测里取不到就不打
         if (td) { LOG("线程表 [S2A_THREAD_DUMP_FRAME=%llu]：", (unsigned long long)(f + 1)); td(); } } }
 uint64_t s2a_ap_frames(void) { return atomic_load_explicit(&g_frames, memory_order_relaxed); }
 // 标称帧率（autoplay_host.h s2a_ap_nominal_fps）= 出图实际跟的节拍（30 / 60）：自动玩家的路线 / 录手柄帧数按 30 帧写，按它折算（10-28 名单线：原先恒回 0，
@@ -136,10 +140,23 @@ int s2a_ap_stall_notice_after(int idle, int n, int lim, int s, int ns, int quiet
 }
 int s2a_ap_stall_notice_due(int idle, int n, int lim) { return s2a_ap_stall_notice_after(idle, n, lim, stall_exit_s(), stall_notice_s(), stall_notice_idle_s()); }
 __attribute__((weak)) int s2a_ui_zh(void) { return 1; }   // 界面语言（s2a_ui_text.h）：iOS ios/app.m、Mac macos/front_mac.m 强定义；别的平台 / 只链本文件的单测按中文
+// 停帧看门外因四态的 getter：弱直引、不再按名字取（OHOS 动态装载场景：OHOS bridge_ohos.cpp 以 RTLD_LOCAL 装载
+//   libS2AEngine.so，OHOS 带命名空间的 musl 链接器不把 LOCAL 装载的库放进 RTLD_DEFAULT 的搜索域，
+//   引擎内部按名字取同库符号全部落空，真机三局四态恒 -1；五个符号都在同一份 .so 里——os.c 四个、
+//   thread.c 一个，导出面没问题（link_engine.py exports.map 的 s2a_* 全导），是取法问题）。弱直引在
+//   静态链接期绑定、平台件缺席时落 0（语义同 dlsym 不中记 -1 的上游判断）；只链本文件的单测由桩
+//   强定义，绑定优先级与 dlsym 桩一致。现场行的其余按名字取（线程栈 / 救场 / 屏幕提示等）不改。
+extern int s2a_guest_frozen(void) __attribute__((weak));
+extern int s2a_host_focused(void) __attribute__((weak));
+extern int s2a_focus_suspend(void) __attribute__((weak));
+extern int s2a_host_sleeping(void) __attribute__((weak));
+extern int s2a_applet_open(void) __attribute__((weak));
 // 屏上那句人话（第一段当提示页标题）：会退出 → 叫玩家划掉重开；不退出 → 可能还在加载。中英两份在 s2a_ui_text.h，按界面语言取
 static const char *stall_note(void) { return stall_exit_s() > 0 ? S2A_UI(S2A_UI_STALL_EXIT) : S2A_UI(S2A_UI_STALL_WAIT); }
 static void (*g_notice_hook)(const char *);
 void s2a_ap_set_notice_hook(void (*fn)(const char *)) { g_notice_hook = fn; }
+static void (*g_banner_hook)(const char *, double);
+void s2a_ap_set_banner_hook(void (*fn)(const char *, double)) { g_banner_hook = fn; }
 // 停帧救场的判据（11-14）：首帧后连续 30 秒窗口里新上屏 ≤ 15 帧（低于 0.5 帧/秒）。不用「10 秒一帧不出」：帧率补丁把交换间隔写成 1000 时，
 //   120 Hz 节拍下每 8.3 秒还出一帧（60 Hz 下 16.7 秒），10 秒判据被这一帧一次次清零、永远不触发，画面却等于停住（真机实测 A 局）；
 //   也不在 10 秒就动手：有的游戏加载时正常停帧十几秒，过早会把好好的帧率补丁误关。正常游戏 30 秒低于 0.5 帧本来就是坏了
@@ -200,14 +217,16 @@ static void stall_tag(char *w, size_t n, uint64_t f, int sec, int foc, int frz) 
              (unsigned long long)f, sec, fp, av, thermal ? thermal() : -1, foc, frz);
 }
 static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
-    (void)a; int (*frozen)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_guest_frozen");   // 两者都在 thread.c；只链 ap_host 的单测由桩提供
+    (void)a;
     // 停帧「外因」四态：宿主焦点 / 失焦暂停（游戏 SetOutOfFocusSuspendingEnabled 要的值）/ 宿主睡眠 / 客机冻结。11-11 诊断包（Mac 局 9 次停帧
-    //   与失焦区间秒级吻合、宿主冻结日志缺席）定不出是玩家切走还是引擎卡死，所以每份现场都带上这四项；全按 dlsym 取，缺符号记 -1，不冒充 0
-    int (*focused)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_host_focused");       // runtime/src/os.c
-    int (*suspend)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_focus_suspend");      // runtime/src/os.c
-    int (*sleeping)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_host_sleeping");     // runtime/src/os.c
-    int (*applet)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_applet_open");        // runtime/src/os.c：系统小程序开着的个数（接口 v2.18）
-    void (*td)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_thread_dump");
+    //   与失焦区间秒级吻合、宿主冻结日志缺席）定不出是玩家切走还是引擎卡死，所以每份现场都带上这四项；
+    //   弱直引（见文件头说明），缺符号（桩 / 实现都没链）时指针为空、记 -1，不冒充 0
+    int (*frozen)(void) = s2a_guest_frozen;      // runtime/src/thread.c
+    int (*focused)(void) = s2a_host_focused;     // runtime/src/os.c
+    int (*suspend)(void) = s2a_focus_suspend;    // runtime/src/os.c
+    int (*sleeping)(void) = s2a_host_sleeping;   // runtime/src/os.c
+    int (*applet)(void) = s2a_applet_open;       // runtime/src/os.c：系统小程序开着的个数（接口 v2.18）
+    void (*td)(void) = s2a_thread_dump;
     int (*hd)(const char *) = (int (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_dump_threads");   // tdump.c：宿主线程调用栈（10-24 xc3 停住靠它定出实化互等）
     void (*msg)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_ios_show_message");   // 第 2 档：屏幕上给玩家一句话（见 s2a_ap_stall_notice_after）
     void (*clr)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_ios_clear_message");   // 帧又走了收掉提示（只收这条，别的提示不动）
@@ -228,7 +247,7 @@ static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
                     LOG("出图停住看门：近 30 秒只上屏 %llu 帧（第 %llu 帧），按停帧处理", (unsigned long long)(f - ring[rn % 30]), (unsigned long long)f);
                     if (rescue && rescue()) {   // 社区帧率补丁开着 → 已当场关、记下次也关；横幅 8 秒告诉玩家（不随帧恢复收掉，读得完）
                         const char *t = S2A_UI(S2A_UI_STALL_PATCH_OFF);
-                        if (g_notice_hook) g_notice_hook(t); else if (banner) banner(t, 8); else if (msg) msg(t);
+                        if (g_banner_hook) g_banner_hook(t, 8); else if (g_notice_hook) g_notice_hook(t); else if (banner) banner(t, 8); else if (msg) msg(t);
                     } else LOG("出图停住看门：没有开着的社区帧率补丁可关，照常继续");
                     if (g_stall_rescue_only) break;   // 只救场：每局只判一次，判完线程退
                 }
@@ -251,8 +270,12 @@ static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
             // 停了多久按 idle 算（每格 250 ms），不是打现场的阈值秒数
             // 屏上只给人话（第几帧、停了几秒在下一行日志里，11-02 维护者：内部读数不上屏）；第一段当提示页标题
             snprintf(shown, sizeof shown, "%s", stall_note());
-            LOG("出图停住看门：停在第 %llu 帧已 %d 秒，屏幕上提示玩家（S2A_STALL_EXIT_S=%d%s）", (unsigned long long)f, idle / 4, stall_exit_s(), stall_exit_s() > 0 ? " 秒后退出" : "，不退出，帧走了就收掉提示");
-            if (g_notice_hook) g_notice_hook(shown); else if (msg) msg(shown);
+            if (g_notice_hook || msg) {
+                LOG("出图停住看门：停在第 %llu 帧已 %d 秒，屏幕上提示玩家（S2A_STALL_EXIT_S=%d%s）", (unsigned long long)f, idle / 4, stall_exit_s(), stall_exit_s() > 0 ? " 秒后退出" : "，不退出，帧走了就收掉提示");
+                if (g_notice_hook) g_notice_hook(shown); else msg(shown);
+            } else {
+                LOG("出图停住看门：停在第 %llu 帧已 %d 秒，当前平台未接屏幕提示（S2A_STALL_EXIT_S=%d%s）", (unsigned long long)f, idle / 4, stall_exit_s(), stall_exit_s() > 0 ? " 秒后退出" : "，不退出");
+            }
         }
         if (idle >= lim && armed && n < 3) {
             armed = 0; n++;
@@ -265,7 +288,7 @@ static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
                 "停帧就有外因，判引擎卡死前先看这一行）",
                 focused ? focused() : -1, suspend ? suspend() : -1, sleeping ? sleeping() : -1, frozen ? frozen() : -1);
             if (td) td();
-            { void (*wd)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_direct_wait_dump"); if (wd) wd(); }   // 直连：图形层各等待点（已提交 / 已完成栅栏、队列在等的别家事件；direct_host.c）——停帧多半是队列在等一个不来的事件；只链本文件的单测取不到就不打
+            if (s2a_direct_wait_dump) s2a_direct_wait_dump();   // 直连：图形层各等待点（已提交 / 已完成栅栏、队列在等的别家事件；direct_host.c）；弱直引适配 RTLD_LOCAL
             continue;
         }
         if (s2a_ap_stall_exit_due(idle, n, lim)) {   // 降级：现场已留 ≥1 份、又停了 S2A_STALL_EXIT_S 秒 → 主动退出，不再无限等
@@ -287,9 +310,9 @@ static int short_ms(void) { const char *e = getenv("DM_STALL_SHORT_MS"); int v =
 static int short_max(void) { const char *e = getenv("DM_STALL_SHORT_N"); int v = e && *e ? atoi(e) : 5; return v < 1 ? 1 : v > 50 ? 50 : v; }
 static void *short_watch(void *a) {
     (void)a; s2a_thread_name("s2a-stall-short");
-    int (*frozen)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_guest_frozen");
-    int (*focused)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_host_focused");
-    void (*td)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_thread_dump");
+    int (*frozen)(void) = s2a_guest_frozen;      // 弱直引（见文件头说明）
+    int (*focused)(void) = s2a_host_focused;
+    void (*td)(void) = s2a_thread_dump;
     int (*hd)(const char *) = (int (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_dump_threads");
     const int thr = short_ms(), cap = short_max(); int n = 0, armed = 1; uint64_t last = s2a_ap_frames(), t_last = now_ns();
     LOG("短停顿现场：已开（上屏帧数停满 %d ms 打一份游戏线程表 + 宿主线程栈，一局至多 %d 份；DM_STALL_SHORT_MS）", thr, cap);

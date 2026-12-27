@@ -19,8 +19,12 @@
 #endif
 #endif
 #include <unistd.h>
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 #include <android/log.h>
+// 安卓真头；OHOS 直连构建由 compat_android/android/log.h（include 路径最前）接 hilog+stderr，
+//   信号武装失败 / 无法转发这类【红】行在鸿蒙上不再全静默；宿主 -D__ANDROID__ 模拟构建走同一 shim 头
+//   （include 必须留在本门内：apk_link / runtime_build 等宿主单测带 -D__ANDROID__ 编译，gcc 16 把
+//   隐式声明的 __android_log_print 当硬错误）。
 #define GS_LOG(...) __android_log_print(ANDROID_LOG_ERROR, "S2Arm", __VA_ARGS__)
 #else
 #define GS_LOG(...) ((void)0)

@@ -772,10 +772,12 @@ static void dq_run(const dq_rec_hdr *h) {
     default: break;
     }
 }
+#if defined(__ANDROID__) || defined(__OHOS__)
+int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
+#endif
 #ifdef __ANDROID__
 // 录制线程是每帧必经的帧线程：常驻进 ADPF 会话（android/native/adpf_hint.c），不靠忙线程扫描的阈值。弱引用：没链 ADPF 的夹具地址为空
 void s2a_adpf_pin_self(void) __attribute__((weak));
-int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 void s2a_capacity_enter_recorder(int creator_tid) __attribute__((weak));
 void s2a_capacity_leave(int role) __attribute__((weak));
 static void dq_leave_capacity(void *unused) {
@@ -807,9 +809,14 @@ const char *s2a_vk_dq_fatal_op(void) {
 static void *dq_recorder_main(void *arg) {
     (void)arg; 
     atomic_store_explicit(&g_dq_rec_self, (uintptr_t)pthread_self(), memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || (defined(__linux__) && defined(_GNU_SOURCE))
     pthread_setname_np(pthread_self(), "s2a-vk-record");
+    // 线程名 POSIX 通用（OHOS musl 直认，profile 里不再匿名）；提级 / 容量登记 / ADPF 仍是安卓专属。
+#endif
+#if defined(__ANDROID__) || defined(__OHOS__)
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(-2);
+#endif
+#ifdef __ANDROID__
     if (s2a_capacity_enter_recorder) s2a_capacity_enter_recorder((int)(intptr_t)arg);
     pthread_cleanup_push(dq_leave_capacity, NULL);
     if (s2a_adpf_pin_self) s2a_adpf_pin_self();

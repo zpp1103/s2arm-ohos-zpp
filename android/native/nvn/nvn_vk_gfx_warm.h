@@ -19,6 +19,12 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan);
 // Both calls honor pipe-call admission during device teardown.
 int nvn_gpu_vk_gfx_warm_supported(void);
 nvn_gpu_rc nvn_gpu_vk_gfx_warm_pipeline(const nvn_gpu_pipe_desc *desc, int require_nan_guard, nvn_gpu_err *err);
+// 预热让路的前台压力窗口（nvk_warm_backoff_ms 开关用；backend_vulkan.c 定义）。
+//   只链子模块的宿主单测没有 backend_vulkan.c：weak 声明，调用方判空后再调。
+void nvn_gpu_vk_warm_pressure_mark(void) __attribute__((weak));
+int nvn_gpu_vk_warm_pressure_active(void) __attribute__((weak));
+// 设备丢失状态查询（backend_vulkan.c 定义；预热池与规范配方用于失活后立即早停，避免空跑与 RSS 飙升）。
+int nvn_gpu_vk_device_lost(void) __attribute__((weak));
 // GPL warm: 并行成对数据源（programs-v6 + TSV 对）GPL PRE + FS 预热（仅 use_gpl && stage_sets && dynrender && gpl_eds && nvk_gpl_warm!=0）
 enum {
     NVN_GPU_GPL_WARM_PRE = 1u << 1, // 与 GPL_PRE 一致

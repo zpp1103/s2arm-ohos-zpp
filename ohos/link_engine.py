@@ -16,6 +16,7 @@ parser.add_argument('--vpx',type=Path,required=True)
 parser.add_argument('--dav1d',type=Path)
 parser.add_argument('--aot-link-inputs',type=Path,required=True)
 parser.add_argument('--direct',type=Path,help='libs2arm_ohos_direct.a: shared NVN frontend + Vulkan direct backend; routing still follows the per-session graphics selection')
+parser.add_argument('--rewriter',type=Path,help='libs2a_rewriter.a: runtime NRO/NSO rewriter and its pinned Capstone/LZ4 objects')
 args=parser.parse_args()
 repo=Path(__file__).resolve().parents[1]
 ndk=args.ndk.resolve();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -49,11 +50,12 @@ sections=out/'sections.ld';sections.write_text('OVERWRITE_SECTIONS { __modules :
 archives=[str(p.resolve()) for p in (args.native,args.audio,args.opus,args.vpx)]
 if args.dav1d: archives.append(str(args.dav1d.resolve()))
 if args.direct: archives.append(str(args.direct.resolve()))
+if args.rewriter: archives.append(str(args.rewriter.resolve()))
 for p in archives:
     if not Path(p).is_file(): raise SystemExit('Missing real native input: '+p)
 args=base+['-fuse-ld=lld','-shared','-o',str(out/'libS2AEngine.so'),str(aot_object)]+objects+[
     '-Wl,--whole-archive']+archives+['-Wl,--no-whole-archive','-Wl,--start-group']+runtime+[
-    '-Wl,--end-group','-Wl,--version-script='+str(exports),'-pthread','-lhilog_ndk.z','-lqos','-lvulkan','-lnative_window','-lohaudio','-lnative_media_vdec','-lnative_media_codecbase','-lnative_media_core',
+    '-Wl,--end-group','-Wl,--version-script='+str(exports),'-pthread','-lhilog_ndk.z','-lqos','-lvulkan','-lnative_window','-lnative_buffer','-lohaudio','-lnative_media_vdec','-lnative_media_codecbase','-lnative_media_core',
     '-Wl,--wrap=vkDestroyImageView','-Wl,--wrap=vkDestroySampler','-Wl,--wrap=vkDestroyBuffer','-Wl,--wrap=vkDestroyDescriptorSetLayout','-Wl,-z,relro','-Wl,-z,now','-Wl,--eh-frame-hdr','-Wl,--gc-sections','-Wl,-T,'+str(sections),'-Wl,--no-undefined','-Wl,--error-limit=0']
 run('link-engine',args)
 run('strip-engine',[str(ndk/('llvm/bin/llvm-strip'+exe)),'-o',str(out/'libS2AEngine.stripped.so'),str(out/'libS2AEngine.so')])

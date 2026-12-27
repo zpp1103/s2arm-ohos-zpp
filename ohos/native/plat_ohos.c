@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -108,6 +109,39 @@ int plat_vm_alias(void *dst, const void *src, size_t size, uint32_t prot) {
 #endif
 }
 
+// ---- Platform memory policy -------------------------------------------------
+// OHOS keeps the guest window anonymous; there is no Apple file-backed commit
+// accounting, so the per-block commit hook has nothing to do here.
+void s2a_guest_commit(uint64_t address, uint64_t size) { (void)address; (void)size; }
+
+// What the system can still give this process. NativeAOT services and the codec
+// ahead limit read it; 0 means unknown and callers stay conservative.
+uint64_t s2a_host_mem_avail(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[160];
+        unsigned long long kb = 0;
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+        }
+        fclose(f);
+        if (kb) return (uint64_t)kb * 1024ull;
+    }
+    long pages = sysconf(_SC_AVPHYS_PAGES);
+    return pages > 0 ? (uint64_t)pages * (uint64_t)plat_page_size() : 0;
+}
+
+// The shell owns the app files directory; the runtime uses it for rewrite and
+// driver caches. bridge_ohos.cpp sets it once the shell has a context.
+static char g_gpu_files_dir[1024];
+void s2a_ohos_set_gpu_files_dir(const char *dir) {
+    if (!dir) { g_gpu_files_dir[0] = 0; return; }
+    snprintf(g_gpu_files_dir, sizeof g_gpu_files_dir, "%s", dir);
+}
+const char *s2a_android_gpu_driver_files_dir(void) {
+    return g_gpu_files_dir[0] ? g_gpu_files_dir : NULL;
+}
+
 int plat_tsd_init(void) { return s2a_ohos_tsd_init(); }
 uint64_t plat_tsd_base(void) { return s2a_ohos_tsd_base(); }
 int plat_tsd_offset(uint32_t key, uint64_t *out) { return s2a_ohos_tsd_offset(key, out); }
@@ -171,8 +205,14 @@ int s2a_gfx_mode(void) {
 }
 // The selection is frozen before relocation; until then the mode is not settled (direct_prompt.c waits on it).
 int s2a_gfx_mode_settled(void) { return s2a_direct_selection_current() != NULL; }
-// rp_present.c 的上屏帧率行（android/native/present_fps.c）：鸿蒙读数走回放层分时行，这里空桩
-void s2a_present_fps_note(int path) { (void)path; }
+// rp_present.c 的上屏帧率行（android/native/present_fps.c）：鸿蒙读数走回放层分时行，不落安卓的 KGSL 行；
+//   但每帧呈现仍要通知宿主侧提频 / 浮层（performance_ohos.cpp 的 s2a_ohos_direct_frame_note）：
+//   采用上游新签名 s2a_present_fps_note(int path)，weak 转调鸿蒙直连帧通知（无强符号时安全空过）。
+extern void s2a_ohos_direct_frame_note(void) __attribute__((weak));
+void s2a_present_fps_note(int path) {
+    (void)path;
+    if (s2a_ohos_direct_frame_note) s2a_ohos_direct_frame_note();
+}
 
 // The shared NVN frontend's bootstrap (hle_nvn.c HLE_FORCE); NULL when the frontend is not linked.
 extern void *h_nvnBootstrapLoader(const char *name) __attribute__((weak));

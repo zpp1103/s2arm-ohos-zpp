@@ -228,4 +228,25 @@ with tempfile.TemporaryDirectory(prefix='s2a-shuffle-guard-') as tmp:
         r = run(src, dst, low)
         assert r[0] == -1 and src.read_bytes() == dst.read_bytes(), name
     print(f"{len(CASES)} GLSL cases + {len(A.spv)} extra modules + 3 bounds cases; failures {fails}; GPU not exercised")
+    # Fragment regression: injected SubgroupLocalInvocationId / SubgroupSize must carry Flat (VUID-StandaloneSpirv-Flat-04744)
+    frag_src, frag_spv, frag_out, frag_low = d / 'frag_shuf.frag', d / 'frag_shuf.spv', d / 'frag_shuf.out.spv', d / 'frag_shuf.low.spv'
+    frag_src.write_text('''#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(location = 0) in float x;
+layout(location = 1) flat in int cond;
+layout(location = 0) out vec4 o;
+void main() {
+    float v = x;
+    if (cond != 0) v = subgroupShuffle(x, 0u);
+    o = vec4(v, 0.0, 0.0, 1.0);
+}
+''')
+    fcmd = [GLSL, '-V', '--target-env', 'vulkan1.3', str(frag_src), '-o', str(frag_spv)] if 'glslang' in GLSL.lower() \
+        else [GLSL, '--target-env=vulkan1.3', str(frag_src), '-o', str(frag_spv)]
+    subprocess.run(fcmd, check=True, capture_output=True)
+    fr, fg, fu, fs, flr = run(frag_spv, frag_out, frag_low)
+    subprocess.run([VAL, '--target-env', 'vulkan1.3', str(frag_out)], check=True)
+    subprocess.run([VAL, '--target-env', 'vulkan1.3', str(frag_low)], check=True)
+    assert fr == 1 and fg >= 1 and fs == 0 and flr >= 0, (fr, fg, fu, fs, flr)
+    print(f"ok   fragment-flat-builtins: guarded {fg}, skipped {fs}, 64-lane lowering {flr}, spirv-val vulkan1.3 PASS")
 raise SystemExit(1 if fails else 0)

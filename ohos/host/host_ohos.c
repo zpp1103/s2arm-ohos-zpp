@@ -8,6 +8,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdatomic.h>
+#include <time.h>
 #include "s2a_hostapi.h"
 #include "host_android.h"
 #include "host_ui.h"
@@ -16,11 +18,71 @@
 #include "runtime_ohos.h"
 #include "../tests/alias_snapshot_probe.h"
 
+// 与 graphics/nvn/gfx/nvn/s2a_warm.h 同一布局；引擎未编直连预热时弱符号为空。
+typedef struct { int phase, why; long total, done; double rate, elapsed; long pending_first; } s2a_warm_state;
+extern int s2a_warm_progress(s2a_warm_state *out) __attribute__((weak));
+
 // Optional new-backend hooks; the default legacy archive has none of them.
 extern int nvn_ohos_set_dirs(const char *, const char *) __attribute__((weak));
 extern void nvn_ohos_set_window(void *, uint32_t, uint32_t) __attribute__((weak));
 extern void nvn_ohos_set_safepoint(void (*)(void)) __attribute__((weak));
 extern void s2a_android_guest_host_safepoint(void);
+extern void s2a_ap_set_notice_hook(void (*)(const char *)) __attribute__((weak));
+extern void s2a_ap_set_banner_hook(void (*)(const char *, double)) __attribute__((weak));
+extern int nvn_gpu_vk_pipe_cache_background(void) __attribute__((weak));
+extern void s2a_host_focus_set(int focused);   // runtime/src/os.c：平台壳是唯一写者（iOS 前后台 / Mac 失焦；鸿蒙此前从未设过）
+extern void s2a_host_sleep_set(int sleeping);  // iOS 同口径：进后台同时算睡眠（服务层据此向 psc 发休眠 / 唤醒请求）
+
+// Stall watch & device-lost notice state polled by the OHOS ArkTS shell.
+// Registered directly via ap_host hooks because bridge_ohos.cpp dlopens libS2AEngine.so with RTLD_LOCAL
+// (so dlsym(RTLD_DEFAULT, "s2a_ios_*") inside the engine cannot see symbols inside the same DSO).
+// Kind values match Index.ets: 0=NONE, 1=PATCH_OFF (timed banner), 2=WAIT (cleared on resume), 3=DEVICE_LOST (sticky).
+static _Atomic int g_stall_wait;
+static _Atomic int g_stall_device_lost;
+static _Atomic uint64_t g_stall_banner_until_ms;
+static uint64_t ohos_stall_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
+}
+static void ohos_stall_notice_cb(const char *text) {
+    atomic_store_explicit(&g_stall_wait, text ? 1 : 0, memory_order_release);
+}
+static void ohos_stall_banner_cb(const char *text, double seconds) {
+    (void)text;
+    uint64_t ms = seconds > 0.0 ? (uint64_t)(seconds * 1000.0 + 0.5) : 8000ull;
+    if (ms < 1000ull) ms = 1000ull;
+    atomic_store_explicit(&g_stall_banner_until_ms, ohos_stall_now_ms() + ms, memory_order_release);
+}
+static void ohos_stall_reset(void) {
+    atomic_store_explicit(&g_stall_wait, 0, memory_order_release);
+    atomic_store_explicit(&g_stall_device_lost, 0, memory_order_release);
+    atomic_store_explicit(&g_stall_banner_until_ms, 0, memory_order_release);
+}
+__attribute__((visibility("default"))) void s2a_ohos_notify_device_lost(void) {
+    atomic_store_explicit(&g_stall_device_lost, 1, memory_order_release);
+}
+__attribute__((visibility("default"))) int s2a_ohos_shell_stall_notice(void) {
+    if (atomic_load_explicit(&g_stall_device_lost, memory_order_acquire)) return 3;
+    uint64_t until = atomic_load_explicit(&g_stall_banner_until_ms, memory_order_acquire);
+    if (until && ohos_stall_now_ms() < until) return 1;
+    if (atomic_load_explicit(&g_stall_wait, memory_order_acquire)) return 2;
+    return 0;
+}
+__attribute__((visibility("default"))) int s2a_ohos_shell_warm_progress(int64_t out[7]) {
+    if (!out || !s2a_warm_progress) return 0;
+    s2a_warm_state w;
+    memset(&w, 0, sizeof w);
+    if (!s2a_warm_progress(&w)) return 0;
+    out[0] = (int64_t)w.phase;
+    out[1] = (int64_t)w.why;
+    out[2] = (int64_t)w.total;
+    out[3] = (int64_t)w.done;
+    out[4] = (int64_t)(w.rate * 1000.0 + 0.5);
+    out[5] = (int64_t)(w.elapsed * 1000.0);
+    out[6] = (int64_t)w.pending_first;
+    return 1;
+}
 
 // This host reuses the platform-neutral HostApi/input/lease implementations.
 // The retained OHNativeWindow is the only source of display dimensions.
@@ -75,6 +137,9 @@ int s2a_ohos_shell_init(void *owner, const char *language, const char *region, c
     s2a_android_host_set_lease(g_lease);
     s2a_wsi_api_fill(g_lease, &g_wsi);
     s2a_android_input_reset();
+    ohos_stall_reset();
+    if (s2a_ap_set_notice_hook) s2a_ap_set_notice_hook(ohos_stall_notice_cb);
+    if (s2a_ap_set_banner_hook) s2a_ap_set_banner_hook(ohos_stall_banner_cb);
     return 0;
 }
 
@@ -106,9 +171,23 @@ int s2a_ohos_shell_detach(void) {
 void s2a_ohos_shell_foreground(int foreground) {
     s2a_ohos_perf_foreground(foreground);
     s2a_ohos_fps_reset_clock();
+    // 看门外因四态（ap_host.c 出图停住看门按 dlsym(RTLD_DEFAULT) 取）：bridge_ohos.cpp 用 RTLD_LOCAL dlopen 引擎，
+    //   引擎内 dlsym 看不到自己 DSO 的符号，四态此前恒 -1=取不到、不算外因，灭屏挂机（直连模式锁屏走 onBackground）
+    //   会被误判成引擎卡死。引擎内直连 os.c 写焦点 / 睡眠：后台即外因，回前台恢复。
+    s2a_host_focus_set(foreground ? 1 : 0);
+    s2a_host_sleep_set(foreground ? 0 : 1);
     if (!foreground) s2a_android_input_reset();
+    // 退后台派驱动管线缓存局中写出（同安卓 bridge.cpp setForeground(false)）：鸿蒙局中几乎不走停局收尾，
+    //   增量段的段复核 / 合并只能在这里做，不做则段只增不减、段号用完后本局新管线不再落盘。weak：没编直连后端时是空指针。
+    if (!foreground && nvn_gpu_vk_pipe_cache_background && nvn_gpu_vk_pipe_cache_background())
+        fprintf(stderr, "[OHOS gpu] 退后台：驱动管线缓存派写者（本局新管线 / 段复核 / 段合并有待做的）\n");
     if (g_ui) s2a_ui_broker_available(g_ui, g_session, foreground != 0);
     if (g_lease) s2a_wsi_set_foreground(g_lease, foreground != 0);
+}
+void s2a_ohos_shell_focus(int focused) {
+    // 只改焦点四态：下拉通知栏 / 系统弹窗失焦（windowEvent WINDOW_INACTIVE）不当作退后台——
+    //   sleep / wsi / 性能浮层都留在前后台口径；游戏要不要失焦暂停由服务层按 SetOutOfFocusSuspendingEnabled 决定。
+    s2a_host_focus_set(focused ? 1 : 0);
 }
 void s2a_ohos_shell_input(uint32_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     {
@@ -640,6 +719,7 @@ int s2a_ohos_shell_run(const char *game, const char *state, const char *modules,
     if (*p || !count) return EINVAL;
     g_game = strdup(game); g_state = strdup(state); g_module_dir = strdup(modules);
     if (!g_game || !g_state || !g_module_dir) return ENOMEM;
+    ohos_stall_reset();
     export_presentation_aspect(g_game);
     load_debug_env(g_state);
     // The shell owns the layout: <files>/states/<title id>. <files> is also the device-profile root (s2a_app_files_dir).

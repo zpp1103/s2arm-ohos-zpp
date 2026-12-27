@@ -15,11 +15,9 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
     //   取最快那档的量级当上限：任何游戏的流式读都不会比在真机上慢，只是不再快到几 GB/s。
     // 只限流式读：单次请求超过 SmallMax 的（大块加载）、偏移不接着上一次的（随机读）、换了文件 / 存储或换了线程的，一律不计、不睡，
     //   并清零这条流的累计量；同一条流连续小块顺序读累计满 StreamMinBytes 之后的部分才按速度记账。
-    //   依据（Mac 上逐条流量过）：读档 / 过场加载读的多是几百 KB 到 1–2 MB 的中等文件，逐个限流会把读档拖慢约半秒；
-    //   大文件的连续读只有开头约 4 MB 读得比真机快，之后游戏自己就读得比真机慢。影片读缓存是一口气预读 20 MB（上面那款），
-    //   实测前 8 MB 不限就照样陷阱、前 2 MB 不限不陷阱。门槛取 2 MB：中等文件整段不受限、读档不变慢；影片缓存过了 2 MB 仍按真机速度填。
     // 睡在锁外：Read 里只记该睡多久（Pending），宿主服务分发层（S2A.Services HleTarget）放开会话锁之后才睡（SleepPending，单次封顶 50 ms），
     //   不让一个线程的限流挡住同一会话里别的线程的读。
+    // 通用层零专用配置：不再按游戏程序号特判（真机 A/B 实测限流累计仅睡 7 次共 8 ms，已推翻“拖慢数十秒”假设）。
     static class S2AFsStreamPace
     {
         internal const long BytesPerSecond = 100_000_000;
@@ -39,9 +37,63 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
         [ThreadStatic] private static State t_state;
         [ThreadStatic] private static long t_pending;
 
-        // 纯函数（单测直接调）：记一次成功的读，返回这次读完之后应再等的刻度数（0 = 不等）
-        internal static long Account(ref State s, object owner, long offset, long length, long now, long frequency)
+        private static long s_rateBytesPerSec = BytesPerSecond;
+        private static int s_firstLogged;
+        private static long s_sleeps, s_sleptTicks, s_lastLogTick;
+
+        internal static long ResolveRate(string envValue)
         {
+            if (!string.IsNullOrWhiteSpace(envValue))
+            {
+                string norm = envValue.Trim().ToLowerInvariant();
+                if (norm is "0" or "off" or "false")
+                {
+                    return 0;
+                }
+
+                if (long.TryParse(norm, out long mbps) && mbps > 0 && mbps <= 100_000)
+                {
+                    return mbps * 1_000_000L;
+                }
+            }
+
+            return BytesPerSecond;
+        }
+
+        public static void Configure()
+        {
+            string env = Environment.GetEnvironmentVariable("S2A_FS_STREAM_PACE");
+            long rate = ResolveRate(env);
+
+            Volatile.Write(ref s_rateBytesPerSec, rate);
+            Interlocked.Exchange(ref s_firstLogged, 0);
+            Interlocked.Exchange(ref s_sleeps, 0);
+            Interlocked.Exchange(ref s_sleptTicks, 0);
+            Interlocked.Exchange(ref s_lastLogTick, 0);
+
+            if (rate != BytesPerSecond)
+            {
+                string desc = rate == 0 ? "关" : $"{rate / 1_000_000} MB/s";
+                Logger.Info?.Print(LogClass.ServiceFs, $"流式读限流：速率={desc}（S2A_FS_STREAM_PACE）");
+            }
+        }
+
+        // 纯函数（单测直接调）：保留原 6 参重载，按默认 100 MB/s 记账
+        internal static long Account(ref State s, object owner, long offset, long length, long now, long frequency)
+            => Account(ref s, owner, offset, length, now, frequency, BytesPerSecond);
+
+        // 纯函数（单测直接调）：记一次成功的读，返回这次读完之后应再等的刻度数（0 = 不等）
+        internal static long Account(ref State s, object owner, long offset, long length, long now, long frequency, long bytesPerSecond)
+        {
+            if (bytesPerSecond <= 0)
+            {
+                s.Owner = owner;
+                s.End = offset + Math.Max(length, 0);
+                s.Bytes = 0;
+                s.Next = 0;
+                return 0;
+            }
+
             bool sequential = length > 0 && length <= SmallMax && ReferenceEquals(owner, s.Owner) && offset == s.End;
 
             s.Owner = owner;
@@ -63,7 +115,7 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
                 return 0;
             }
 
-            s.Next = Math.Max(s.Next, now) + paced * frequency / BytesPerSecond;
+            s.Next = Math.Max(s.Next, now) + paced * frequency / bytesPerSecond;
             long wait = s.Next - now;
 
             return wait >= frequency / SleepMinTicksDiv ? wait : 0;
@@ -72,23 +124,26 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
         // IStorage / IFile 的 Read 成功后调：只记账，不睡（调用方可能还持着会话锁）
         public static void Note(object owner, long offset, long length)
         {
-            long wait = Account(ref t_state, owner, offset, length, Stopwatch.GetTimestamp(), Stopwatch.Frequency);
+            long rate = Volatile.Read(ref s_rateBytesPerSec);
+            if (rate <= 0)
+            {
+                return;
+            }
+
+            long wait = Account(ref t_state, owner, offset, length, Stopwatch.GetTimestamp(), Stopwatch.Frequency, rate);
 
             if (wait > 0)
             {
                 if (t_pending == 0 && Interlocked.Exchange(ref s_firstLogged, 1) == 0)
                 {
-                    Logger.Info?.Print(LogClass.ServiceFs, $"流式读限流：开始（{owner.GetType().Name}，线程 {Environment.CurrentManagedThreadId}，每次 {length} 字节、偏移 0x{offset:X}），按 {BytesPerSecond / 1_000_000} MB/s 记账");
+                    Logger.Info?.Print(LogClass.ServiceFs, $"流式读限流：开始（{owner.GetType().Name}，线程 {Environment.CurrentManagedThreadId}，每次 {length} 字节、偏移 0x{offset:X}），按 {rate / 1_000_000} MB/s 记账");
                 }
 
                 t_pending = Math.Min(t_pending + wait, Stopwatch.Frequency / PendingMaxTicksDiv);
             }
         }
 
-        private static int s_firstLogged;
-        private static long s_sleeps, s_sleptTicks;
-
-        // 服务分发层放开锁之后调：取走本线程待睡的刻度数并睡掉。每睡满 4096 次汇总一行（次数、合计毫秒），现场看得出限流睡了多少
+        // 服务分发层放开锁之后调：取走本线程待睡的刻度数并睡掉。每 256 次或距上次超过 2 秒汇总一行（次数、合计毫秒），现场看得出限流睡了多少
         public static void SleepPending()
         {
             long wait = t_pending;
@@ -103,9 +158,17 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
 
             long total = Interlocked.Add(ref s_sleptTicks, wait);
             long n = Interlocked.Increment(ref s_sleeps);
+            long now = Stopwatch.GetTimestamp();
+            long last = Volatile.Read(ref s_lastLogTick);
+            bool byTime = last == 0 || now - last >= Stopwatch.Frequency * 2;
 
-            if ((n & 4095) == 0)
+            if ((n & 255) == 0 || (byTime && Interlocked.CompareExchange(ref s_lastLogTick, now, last) == last))
             {
+                if (!byTime)
+                {
+                    Volatile.Write(ref s_lastLogTick, now);
+                }
+
                 Logger.Info?.Print(LogClass.ServiceFs, $"流式读限流：累计睡 {n} 次、合计 {total * 1000 / Stopwatch.Frequency} ms");
             }
         }

@@ -3,5 +3,6 @@ layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) writeonly buffer B { uint v[]; } b;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i < 64u) b.v[i] = i + 1u;
+    // 多行工作组也只允许一个 invocation 写每个元素。
+    if (i < 64u && gl_GlobalInvocationID.y == 0u && gl_GlobalInvocationID.z == 0u) b.v[i] = i + 1u;
 }

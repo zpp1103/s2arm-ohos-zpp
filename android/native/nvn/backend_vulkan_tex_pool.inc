@@ -68,6 +68,12 @@ static void tex_stg_spec(const struct s2a_vk_device *dev) {
     else if (local < 12 * gib) { g_tex_stg_high = 256ull << 20; g_tex_stg_pre = 128ull << 20; g_tex_stg_idle = 64ull << 20; }
     else { g_tex_stg_high = 384ull << 20; g_tex_stg_pre = 192ull << 20; g_tex_stg_idle = 64ull << 20; }
     if (!nvn_plat_flag("nvk_stg_pretouch", 1)) g_tex_stg_pre = 0;
+    // 调试包：显式指定档位（MiB，> 0 才生效；预触量跟随封顶），压低封顶验淘汰 / 验「读档显存过线」假设；玩家包恒取堆分档。
+    { int mb = nvn_plat_flag("nvk_stg_high_mb", 0); if (mb > 0) g_tex_stg_high = (uint64_t)mb << 20; }
+    { int mb = nvn_plat_flag("nvk_stg_pre_mb", 0); if (mb > 0) g_tex_stg_pre = (uint64_t)mb << 20; }
+    { int mb = nvn_plat_flag("nvk_stg_idle_mb", 0); if (mb > 0) g_tex_stg_idle = (uint64_t)mb << 20; }
+    if (g_tex_stg_pre > g_tex_stg_high) g_tex_stg_pre = g_tex_stg_high;
+    if (g_tex_stg_idle > g_tex_stg_high) g_tex_stg_idle = g_tex_stg_high;
     { char m[224]; size_t o = 0;
       o += (size_t)snprintf(m + o, sizeof m - o, "暂存池档位：device-local 堆");
       if (dev) for (uint32_t i = 0; i < dev->memory.memoryHeapCount && o + 32 < sizeof m; i++)

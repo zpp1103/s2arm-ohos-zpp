@@ -47,6 +47,7 @@
 #endif
 #include <linux/futex.h>
 #include <sys/syscall.h>
+#include <fcntl.h>
 #endif
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -1920,13 +1921,23 @@ static void samecore_sample(void) {
     if (b) { atomic_fetch_add(&g_sc_b, 1); uint64_t z = 0; atomic_compare_exchange_strong(&g_sc_b_pair, &z, pb); }
     if (cc) { atomic_fetch_add(&g_sc_c, 1); uint64_t z = 0; atomic_compare_exchange_strong(&g_sc_c_pair, &z, pc); }
 }
+static void samecore_log(const char *when);
 static void *samecore_thread(void *x) { (void)x;
 #if defined(__APPLE__)
     pthread_setname_np("s2a-同核并发诊断");
 #else
     pthread_setname_np(pthread_self(), "s2a-samecore");
 #endif
-    for (;;) { struct timespec ts = {0, 2000000}; nanosleep(&ts, NULL); samecore_sample(); } return NULL; }
+    // 外部强退不会走 lifecycle 收局。仅诊断线程按单调钟打累计快照，不重置统计。
+    uint64_t last = now_ns();
+    for (;;) {
+        struct timespec ts = {0, 2000000}; nanosleep(&ts, NULL);
+        samecore_sample();
+        uint64_t now = now_ns();
+        if (now - last >= 5000000000ull) { samecore_log("运行中"); last = now; }
+    }
+    return NULL;
+}
 static void samecore_init(void) { static _Atomic int done; if (!samecore_on() || atomic_exchange(&done, 1)) return;
     LOG("同核并发诊断：开（S2A_SAMECORE_DIAG=1，每 2 ms 采一次；虚拟核%s）", cores_on() ? "开" : "关");
     pthread_t t; pthread_create(&t, NULL, samecore_thread, NULL); pthread_detach(t); }
@@ -3826,6 +3837,16 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
         uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2]; int64_t val64 = (int64_t)regs[2];
         if (addr & (type == 3 ? 7 : 3)) { regs[0] = 0xCC01; return 1; }   // InvalidAddress（Ryujinx Syscall.WaitForAddress；64 位按 8 字节）
         if ((unsigned)type > 3) { regs[0] = 0xF001; return 1; }        // InvalidEnumValue：原先未知类型按「小于则等」执行
+        // 快路径（同 ArbitrateLock 0x1A）：条件已不满足时不拿全局锁 G、不改内存，直接以 SEQ_CST 线性化点返回 R_BAD_STATE。
+        {
+            int fast_ok;
+            if (type == 3) fast_ok = (int64_t)__atomic_load_n((uint64_t *)addr, __ATOMIC_SEQ_CST) == val64;
+            else {
+                int32_t fv = (int32_t)__atomic_load_n((uint32_t *)addr, __ATOMIC_SEQ_CST);
+                fast_ok = type == 2 ? fv == val : fv < val;
+            }
+            if (!fast_ok) { regs[0] = (uint64_t)R_BAD_STATE; return 1; }
+        }
         glock();
         int64_t r; uint32_t v = ld32(addr);
         int ok = type == 3 ? (int64_t)__atomic_load_n((uint64_t *)addr, __ATOMIC_SEQ_CST) == val64 : type == 2 ? (int32_t)v == val : (int32_t)v < val;
@@ -4360,6 +4381,10 @@ void s2a_thread_dump(void) {
     // 500 ms 仍拿不到才是真被占（崩溃发生在持锁时 / 持锁阻塞）
     int got = 0; for (int i = 0; i < 500 && !(got = !pthread_mutex_trylock(&G)); i++) usleep(1000);
     if (!got) { LOG("线程表：全局锁 500 ms 拿不到，跳过（崩溃发生在持锁时，或有线程持锁阻塞）"); return; }
+#if !defined(__APPLE__)
+    int sr_pfd[2] = {-1, -1};
+    int sr_ok = (pipe2(sr_pfd, O_NONBLOCK | O_CLOEXEC) == 0);
+#endif
     for (thr_t *t = g_all; t; t = t->all) {
         module_t *m = module_of((void *)t->last_lr);
 #if defined(__APPLE__)
@@ -4437,6 +4462,32 @@ void s2a_thread_dump(void) {
             //   而「持核者在哪」正是判「等核是不是被持核者卡住」的唯一线索，所以原样把地址打出来
             else if (run && (pc || lr)) LOG("    客体回溯（在跑，采样）：pc %#llx lr %#llx 不在游戏模块内（宿主代码），fp %#llx%s", (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)fp0, hn ? hb : "");
         }
+#else
+        // 非 Apple 平台：借最近 svc 入口保存的 last_fp / last_lr 与非阻塞自管道做内核安全读，
+        // 坏指针只会让 write() 返回 EFAULT 而不会崩，且不依赖 process_vm_readv 权限。
+        if (!t->exited && t->started && sr_ok) {
+            char bt[2048], w[256]; int bn = 0;
+            uint64_t lr = t->last_lr, fp = t->last_fp;
+            if (lr && module_of((void *)lr) && s2a_guest_where(lr, w, sizeof w))
+                bn += snprintf(bt + bn, sizeof bt - bn, " lr %s", w);
+            for (int d = 0; d < 16 && fp && !(fp & 0xF); d++) {
+                uint64_t fr[2] = {0, 0};
+                ssize_t wr = write(sr_pfd[1], (const void *)(uintptr_t)fp, sizeof fr);
+                if (wr != (ssize_t)sizeof fr) {
+                    if (wr > 0) { uint8_t drain[16]; (void)read(sr_pfd[0], drain, (size_t)wr); }
+                    break;
+                }
+                ssize_t rd = read(sr_pfd[0], fr, sizeof fr);
+                if (rd != (ssize_t)sizeof fr) break;
+                uint64_t ra = fr[1] & 0x0000007fffffffffull;
+                if (ra && module_of((void *)ra) && s2a_guest_where(ra, w, sizeof w))
+                    bn += snprintf(bt + bn, sizeof bt - bn, " ← %s", w);
+                else break;
+                if (fr[0] <= fp || bn >= (int)sizeof bt - 256) break;
+                fp = fr[0];
+            }
+            if (bn) LOG("    客体回溯（最近svc）：%s", bt);
+        }
 #endif
         if (t->tlr && !t->exited) { uint64_t tt = *(uint64_t *)((uint8_t *)t->tlr + 0x1f8);   // SDK 线程对象里的句柄字段（锁标签来源）与线程句柄不一致时打出
             if (tt >= 0x1000 && *(uint32_t *)(tt + 0x1b0) != t->handle) LOG("    线程对象 %#llx 句柄字段(+0x1b0) %#x ≠ 线程句柄", (unsigned long long)tt, *(uint32_t *)(tt + 0x1b0)); }
@@ -4486,6 +4537,22 @@ void s2a_thread_dump(void) {
                   LOG("    键周围内存 %#llx：%08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x", (unsigned long long)a0,
                       m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
               else LOG("    键周围内存 %#llx：读不了", (unsigned long long)a0); }
+#else
+            if (sr_ok) {
+                uint64_t a0 = (t->waddr < t->wkey ? t->waddr : t->wkey) & ~0xFull;
+                if (a0 >= 0x1000) {
+                    a0 -= 0x10;
+                    uint32_t m[12] = {0};
+                    ssize_t wr = write(sr_pfd[1], (const void *)(uintptr_t)a0, sizeof m);
+                    if (wr == (ssize_t)sizeof m && read(sr_pfd[0], m, sizeof m) == (ssize_t)sizeof m)
+                        LOG("    键周围内存 %#llx：%08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x", (unsigned long long)a0,
+                            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+                    else {
+                        if (wr > 0) { uint8_t drain[48]; (void)read(sr_pfd[0], drain, (size_t)wr); }
+                        LOG("    键周围内存 %#llx：读不了", (unsigned long long)a0);
+                    }
+                }
+            }
 #endif
         }
         if (t->wkind && t->wkind != 2 && !t->exited) LOG("    已等 %.0f ms", mach_ms(thread_clock() - t->wait_t0));
@@ -4498,6 +4565,9 @@ void s2a_thread_dump(void) {
             LOG("    等同步句柄 %d 个：%s", t->wn, b);
         }
     }
+#if !defined(__APPLE__)
+    if (sr_ok) { close(sr_pfd[0]); close(sr_pfd[1]); }
+#endif
     pthread_mutex_unlock(&G);
 }
 

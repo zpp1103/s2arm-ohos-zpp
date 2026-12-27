@@ -25,6 +25,19 @@ extern "C" uint64_t s2a_ohos_present_count(void);
 
 namespace {
 pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
+static const char *s2a_ohos_bundle_name() {
+    static char name[256];
+    if (!name[0]) {
+        FILE *f = std::fopen("/proc/self/cmdline", "rb");
+        if (f) {
+            size_t n = std::fread(name, 1, sizeof name - 1, f);
+            std::fclose(f);
+            name[n] = 0;
+        }
+        if (!name[0]) std::snprintf(name, sizeof name, "%s", "io.s2arm.ohos.dev");
+    }
+    return name;
+}
 #if S2A_HAS_HMS_HINTS
 OpenGTX_Context *context;
 decltype(&HMS_OpenGTX_CreateContext) create_context;
@@ -46,9 +59,11 @@ OpenGTX_GameSceneInfo game_scene(OpenGTX_SceneID id, const char *description) {
 }
 #endif
 std::atomic<bool> first_frame{false};
+std::atomic<bool> perf_inited{false};
 // Presented-frame counter for the optional in-game FPS readout (both graphics paths call perf_present).
 std::atomic<uint64_t> presented{0};
-int render_thread,draw_thread;
+std::atomic<int> render_thread{0},draw_thread{0},done_thread{0},guest_main_thread{0};
+pthread_mutex_t perf_mu=PTHREAD_MUTEX_INITIALIZER;
 #if S2A_HAS_HMS_HINTS
 OpenGTX_ConfigDescription g_config;
 void temperature(OpenGTX_TempLevel level) { std::fprintf(stderr,"[OHOS game hints] thermalLevel=%d; system thermal policy retained\n",(int)level); }
@@ -60,22 +75,62 @@ void temperature(OpenGTX_TempLevel level) { std::fprintf(stderr,"[OHOS game hint
 using E=GamePerformance_ErrorCode;
 #define GP(name) reinterpret_cast<decltype(&HMS_GamePerformance_##name)>(dlsym(lib,"HMS_GamePerformance_" #name))
 static const int initial_scene_fps=30;   // 第一个 10 秒窗口之前还没有测量值，只作占位
+static int done_key_ok=1;   // 该系统不认三段式（UpdateSceneInfo 回 401）就记住，本会话退回两段式，不再试
 // SceneInfo 是一次性对象，字段全量上报：每次都带齐，只有当前帧率会变。
 static int game_perf_scene(void *lib,int fps) {
+    pthread_mutex_lock(&perf_mu);
+    if(!lib) { pthread_mutex_unlock(&perf_mu); return -1; }
     auto create_scene=GP(CreateSceneInfo);
     GamePerformance_SceneInfo *si=nullptr;
-    if(!create_scene||create_scene(&si)!=GAME_PERFORMANCE_SUCCESS)return -1;
-    char keys[33];snprintf(keys,sizeof keys,"render|%d|logic|%d",render_thread,draw_thread?draw_thread:main_thread);
-    GP(SceneInfo_SetSceneID)(si,7);GP(SceneInfo_SetDescription)(si,"playing");
+    if(!create_scene||create_scene(&si)!=GAME_PERFORMANCE_SUCCESS) { pthread_mutex_unlock(&perf_mu); return -1; }
+    const bool playing=first_frame.load(std::memory_order_acquire);
+    const int rt=render_thread.load(std::memory_order_relaxed);
+    const int dt=draw_thread.load(std::memory_order_relaxed);
+    const int dnt=done_thread.load(std::memory_order_relaxed);
+    const int gmt=guest_main_thread.load(std::memory_order_relaxed);
+    const int logic_tid=playing?(dt>0?dt:(gmt>0?gmt:main_thread)):(gmt>0?gmt:main_thread);
+    char keys[64];
+    const char *done_env=getenv("DEBUG_S2A_DONE_KEY");
+    const int use_done=playing&&rt>0&&dnt>0&&done_key_ok&&!(done_env&&*done_env=='0');
+    bool single_logic=false;
+    if(use_done)snprintf(keys,sizeof keys,"render|%d|logic|%d|done|%d",rt,logic_tid,dnt);
+    else if(rt>0)snprintf(keys,sizeof keys,"render|%d|logic|%d",rt,logic_tid);
+    else { snprintf(keys,sizeof keys,"logic|%d",logic_tid); single_logic=true; }
+    GP(SceneInfo_SetSceneID)(si,7);GP(SceneInfo_SetDescription)(si,playing?"playing":"loading");
     GP(SceneInfo_SetImportanceLevel)(si,GAME_PERFORMANCE_SIL_LEVEL5);
     GP(SceneInfo_SetRecommendedCpuLevel)(si,GAME_PERFORMANCE_CPU_LEVEL_HIGH);
     GP(SceneInfo_SetRecommendedGpuLevel)(si,GAME_PERFORMANCE_GPU_LEVEL_HIGH);
     GP(SceneInfo_SetRecommendedDdrLevel)(si,GAME_PERFORMANCE_DDR_LEVEL_HIGH);
     GP(SceneInfo_SetMaxFrameRate)(si,60);GP(SceneInfo_SetCurrentFrameRate)(si,fps);
     E kr=GP(SceneInfo_SetKeyThread)(si,keys);
+    if(use_done&&kr!=GAME_PERFORMANCE_SUCCESS) {
+        const int kr0=(int)kr;
+        done_key_ok=0;
+        snprintf(keys,sizeof keys,"render|%d|logic|%d",rt,logic_tid);
+        kr=GP(SceneInfo_SetKeyThread)(si,keys);
+        std::fprintf(stderr,"[OHOS gameperf] done key SetKeyThread=%d：本会话退回两段式 keys=%s(%d)\n",kr0,keys,(int)kr);
+    } else if(single_logic&&kr!=GAME_PERFORMANCE_SUCCESS) {
+        const int kr0=(int)kr;
+        snprintf(keys,sizeof keys,"render|%d|logic|%d",logic_tid,logic_tid);
+        kr=GP(SceneInfo_SetKeyThread)(si,keys);
+        std::fprintf(stderr,"[OHOS gameperf] loading single logic SetKeyThread=%d：退回双段 keys=%s(%d)\n",kr0,keys,(int)kr);
+    }
     int rc=(int)GP(UpdateSceneInfo)(si);
-    std::fprintf(stderr,"[OHOS gameperf] scene=%d fps=%d keyThread=%s(%d)\n",rc,fps,keys,(int)kr);
+    if(use_done&&done_key_ok&&rc==401) {
+        done_key_ok=0;
+        snprintf(keys,sizeof keys,"render|%d|logic|%d",rt,logic_tid);
+        GP(SceneInfo_SetKeyThread)(si,keys);
+        rc=(int)GP(UpdateSceneInfo)(si);
+        std::fprintf(stderr,"[OHOS gameperf] done key 401：本会话退回两段式重报 rc=%d\n",rc);
+    } else if(single_logic&&rc==401) {
+        snprintf(keys,sizeof keys,"render|%d|logic|%d",logic_tid,logic_tid);
+        GP(SceneInfo_SetKeyThread)(si,keys);
+        rc=(int)GP(UpdateSceneInfo)(si);
+        std::fprintf(stderr,"[OHOS gameperf] loading single logic 401：退回双段重报 rc=%d\n",rc);
+    }
+    std::fprintf(stderr,"[OHOS gameperf] scene=%d(%s) fps=%d keyThread=%s(%d)\n",rc,playing?"playing":"loading",fps,keys,(int)kr);
     GP(DestroySceneInfo)(&si);
+    pthread_mutex_unlock(&perf_mu);
     return rc;
 }
 void *game_perf_watch(void *arg) {
@@ -125,19 +180,21 @@ void game_perf_begin(void) {
     if(!create_init||!set_bundle||!init)return;
     GamePerformance_InitParameters *ip=nullptr;
     E rc=create_init(&ip);
-    if(rc==GAME_PERFORMANCE_SUCCESS) { set_bundle(ip,"com.xiaoboluo.s2arm.probe");if(set_ver)set_ver(ip,"0.3.9");rc=init(ip);if(destroy_init)destroy_init(&ip); }
-    std::fprintf(stderr,"[OHOS gameperf] init=%d\n",(int)rc);
+    if(rc==GAME_PERFORMANCE_SUCCESS) { set_bundle(ip,s2a_ohos_bundle_name());if(set_ver)set_ver(ip,"0.3.9");rc=init(ip);if(destroy_init)destroy_init(&ip); }
+    std::fprintf(stderr,"[OHOS gameperf] init=%d bundle=%s\n",(int)rc,s2a_ohos_bundle_name());
     if(rc!=GAME_PERFORMANCE_SUCCESS)return;
     GamePerformance_PackageInfo *pi=nullptr;
     auto create_pkg=GP(CreatePackageInfo);
     if(create_pkg&&create_pkg(&pi)==GAME_PERFORMANCE_SUCCESS) {
-        GP(PackageInfo_SetBundleName)(pi,"com.xiaoboluo.s2arm.probe");GP(PackageInfo_SetAppVersion)(pi,"0.3.9");
+        GP(PackageInfo_SetBundleName)(pi,s2a_ohos_bundle_name());GP(PackageInfo_SetAppVersion)(pi,"0.3.9");
         GP(PackageInfo_SetEngineType)(pi,GAME_PERFORMANCE_ENGINE_TYPE_OTHERS);GP(PackageInfo_SetEngineVersion)(pi,"S2Arm");
         GP(PackageInfo_SetGameType)(pi,GAME_PERFORMANCE_GAME_TYPE_RPG);GP(PackageInfo_SetVulkanSupported)(pi,true);
         std::fprintf(stderr,"[OHOS gameperf] package=%d\n",(int)GP(UpdatePackageInfo)(pi));
         GP(DestroyPackageInfo)(&pi);
     }
-    render_thread=gettid();
+    if(!first_frame.load(std::memory_order_relaxed)) {
+        // Loading phase keeps scene=loading until first frame arrives.
+    }
     game_perf_scene(lib,initial_scene_fps);
     g_perf_lib=lib;
     pthread_t t;
@@ -146,12 +203,36 @@ void game_perf_begin(void) {
 // 拆出绘制线程后把它报成关键线程，顶替 logic（系统对三段式返回 401）。DEBUG_S2A_DRAW_KEY=0 不报。
 extern "C" void s2a_ohos_report_draw_thread(int tid) {
     const char *m=getenv("DEBUG_S2A_DRAW_KEY");
-    if(!g_perf_lib||(m&&*m=='0'))return;
-    draw_thread=tid;
+    if(tid<=0||(m&&*m=='0'))return;
+    draw_thread.store(tid,std::memory_order_relaxed);
+    if(!g_perf_lib)return;
     game_perf_scene(g_perf_lib,initial_scene_fps);
+}
+// 完成线程报进 keyThread 的 "done|" 段：backend_vulkan.c 起完成线程时叫一次（每会话一条）。
+extern "C" void s2a_ohos_report_done_thread(int tid) {
+    if(tid<=0||tid==done_thread.load(std::memory_order_relaxed))return;
+    done_thread.store(tid,std::memory_order_relaxed);
+    if(!g_perf_lib||!first_frame.load(std::memory_order_acquire))return;
+    game_perf_scene(g_perf_lib,initial_scene_fps);
+}
+extern "C" void s2a_ohos_report_guest_main(int tid) {
+    if(tid<=0||tid==guest_main_thread.load(std::memory_order_relaxed))return;
+    guest_main_thread.store(tid,std::memory_order_relaxed);
+    if(g_perf_lib&&!first_frame.load(std::memory_order_acquire)) {
+        game_perf_scene(g_perf_lib,initial_scene_fps);
+    }
+    pthread_mutex_lock(&mutex);
+    if(context&&!first_frame.load(std::memory_order_acquire)) {
+        g_config.gameMainThreadId=tid;
+        g_config.gameKeyThreadIds[0]=tid;
+        configure(context,&g_config);
+    }
+    pthread_mutex_unlock(&mutex);
 }
 #else
 extern "C" void s2a_ohos_report_draw_thread(int) {}
+extern "C" void s2a_ohos_report_done_thread(int) {}
+extern "C" void s2a_ohos_report_guest_main(int) {}
 #endif
 // DEBUG_S2A_QOS_PROBE=<延迟秒>：游戏运行中逐档量一条新线程的计算速度，看 QoS / 绑核能不能拿到大核。
 struct QosProbeArg { int qos; unsigned long mask; double rate; int cpu; };
@@ -245,8 +326,48 @@ static void *gtx_keys_main(void *) {
     return nullptr;
 }
 #endif
+static void perf_init_once(bool from_render) {
+    if(from_render) render_thread.store(gettid(),std::memory_order_relaxed);
+    if(perf_inited.exchange(true))return;
+#if S2A_HAS_HMS_HINTS
+    game_perf_begin();
+    void *library=dlopen("libopengtx.so",RTLD_NOW|RTLD_LOCAL);
+    if(!library) { std::fprintf(stderr,"[OHOS game hints] OpenGTX unavailable; normal scheduling\n");return; }
+#define LOAD(field,name) field=reinterpret_cast<decltype(field)>(dlsym(library,name)); if(!field)return
+    LOAD(create_context,"HMS_OpenGTX_CreateContext");LOAD(configure,"HMS_OpenGTX_SetConfiguration");
+    LOAD(activate,"HMS_OpenGTX_Activate");LOAD(deactivate,"HMS_OpenGTX_Deactivate");
+    LOAD(destroy,"HMS_OpenGTX_DestroyContext");LOAD(scene,"HMS_OpenGTX_DispatchGameSceneInfo");
+#undef LOAD
+    pthread_mutex_lock(&mutex);
+    context=create_context(temperature);
+    if(context) {
+        const int rt=render_thread.load(std::memory_order_relaxed);
+        const int gmt=guest_main_thread.load(std::memory_order_relaxed);
+        const int mt=gmt>0?gmt:main_thread;
+        OpenGTX_ConfigDescription &config=g_config;
+        config.mode=SCENE_MODE; config.targetFPS=60; // Host ceiling; does not change guest timing or claim 60 FPS.
+        config.packageName=const_cast<char*>(s2a_ohos_bundle_name());
+        config.appVersion=const_cast<char*>("0.3.9");config.engineType=OTHERS_ENGINE;
+        config.engineVersion=const_cast<char*>("S2Arm OHOS Vulkan");config.gameType=OTHERS_TYPE;
+        config.pictureQualityMaxLevel=QHD;
+        config.resolutionMaxValue={height,width};
+        config.gameMainThreadId=mt;config.gameRenderThreadId=rt>0?rt:mt;
+        config.gameKeyThreadIds[0]=mt;config.gameKeyThreadIds[1]=rt>0?rt:mt;config.vulkanSupport=true;
+        int rc=configure(context,&config);
+        if(const char *e=std::getenv("DEBUG_S2A_GTX_KEYS"); e&&e[0]=='1'&&!e[1]) { pthread_t t;if(!pthread_create(&t,nullptr,gtx_keys_main,nullptr))pthread_detach(t); }
+        if(rc==0&&foreground)rc=activate(context);
+        std::fprintf(stderr,"[OHOS game hints] OpenGTX configure/activate=%d targetCeiling=60 actualFPS=unmeasured (from_render=%d)\n",rc,(int)from_render);
+        if(rc!=0)destroy(&context);
+        else { auto loading=game_scene(LOADING,"shader-cache-and-game-start");int sr=scene(context,&loading);std::fprintf(stderr,"[OHOS game hints] loading scene=%d size=%dx%d\n",sr,width,height); }
+    } else std::fprintf(stderr,"[OHOS game hints] OpenGTX context unavailable\n");
+    pthread_mutex_unlock(&mutex);
+#else
+    std::fprintf(stderr,"[OHOS game hints] built without HMS headers; public QoS and frame counters retained\n");
+#endif
+}
 extern "C" void s2a_ohos_perf_session(int w,int h) {
     width=w;height=h;main_thread=gettid();
+    perf_init_once(false);
 }
 extern "C" void s2a_ohos_perf_begin(void) {
     // Scheduling hint for the actual GPU owner, not affinity/frequency forcing.
@@ -260,37 +381,7 @@ extern "C" void s2a_ohos_perf_begin(void) {
         pthread_t t;
         if(!pthread_create(&t,nullptr,pgo_dump,reinterpret_cast<void *>(static_cast<long>(std::atoi(e)))))pthread_detach(t);
     }
-#if S2A_HAS_HMS_HINTS
-    game_perf_begin();
-    void *library=dlopen("libopengtx.so",RTLD_NOW|RTLD_LOCAL);
-    if(!library) { std::fprintf(stderr,"[OHOS game hints] OpenGTX unavailable; normal scheduling\n");return; }
-#define LOAD(field,name) field=reinterpret_cast<decltype(field)>(dlsym(library,name)); if(!field)return
-    LOAD(create_context,"HMS_OpenGTX_CreateContext");LOAD(configure,"HMS_OpenGTX_SetConfiguration");
-    LOAD(activate,"HMS_OpenGTX_Activate");LOAD(deactivate,"HMS_OpenGTX_Deactivate");
-    LOAD(destroy,"HMS_OpenGTX_DestroyContext");LOAD(scene,"HMS_OpenGTX_DispatchGameSceneInfo");
-#undef LOAD
-    pthread_mutex_lock(&mutex);
-    context=create_context(temperature);
-    if(context) {
-        OpenGTX_ConfigDescription &config=g_config;
-        config.mode=SCENE_MODE; config.targetFPS=60; // Host ceiling; does not change guest timing or claim 60 FPS.
-        config.packageName=const_cast<char*>("com.xiaoboluo.s2arm.probe");
-        config.appVersion=const_cast<char*>("0.3.9");config.engineType=OTHERS_ENGINE;
-        config.engineVersion=const_cast<char*>("S2Arm OHOS Vulkan");config.gameType=OTHERS_TYPE;
-        config.pictureQualityMaxLevel=QHD;
-        config.resolutionMaxValue={height,width};config.gameMainThreadId=main_thread;config.gameRenderThreadId=gettid();
-        config.gameKeyThreadIds[0]=main_thread;config.gameKeyThreadIds[1]=gettid();config.vulkanSupport=true;
-        int rc=configure(context,&config);
-        if(const char *e=std::getenv("DEBUG_S2A_GTX_KEYS"); e&&e[0]=='1'&&!e[1]) { pthread_t t;if(!pthread_create(&t,nullptr,gtx_keys_main,nullptr))pthread_detach(t); }
-        if(rc==0&&foreground)rc=activate(context);
-        std::fprintf(stderr,"[OHOS game hints] OpenGTX configure/activate=%d targetCeiling=60 actualFPS=unmeasured\n",rc);
-        if(rc!=0)destroy(&context);
-        else { auto loading=game_scene(LOADING,"shader-cache-and-game-start");int sr=scene(context,&loading);std::fprintf(stderr,"[OHOS game hints] loading scene=%d size=%dx%d\n",sr,width,height); }
-    } else std::fprintf(stderr,"[OHOS game hints] OpenGTX context unavailable\n");
-    pthread_mutex_unlock(&mutex);
-#else
-    std::fprintf(stderr,"[OHOS game hints] built without HMS headers; public QoS and frame counters retained\n");
-#endif
+    perf_init_once(true);
 }
 extern "C" __attribute__((visibility("default"))) uint64_t s2a_ohos_present_count(void) {
     // The replay backend does not call the legacy perf_present hook. Its count
@@ -331,11 +422,12 @@ static void gtx_measured_sample(uint64_t total) {
 static int g_frames_fd=-2;
 static char g_frames_buf[8192];
 static size_t g_frames_used;
-static uint64_t g_frames_last_us;
+static uint64_t g_frames_last_us, g_frames_count;
+static pthread_mutex_t g_frames_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_boot_us;
 static uint64_t mono_us() { timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000u+t.tv_nsec/1000; }
 __attribute__((constructor)) static void note_boot_time() { g_boot_us=mono_us(); }
-static void frames_tsv(uint64_t frame) {
+static void frames_tsv_locked() {
     if(g_frames_fd==-2) {
         const char *p=std::getenv("S2A_FRAMES_TSV");
         g_frames_fd=p&&*p?open(p,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0644):-1;
@@ -343,16 +435,32 @@ static void frames_tsv(uint64_t frame) {
         else if(p&&*p) std::fprintf(stderr,"[OHOS] 【红】frames.tsv 打不开（%s）\n",p);
     }
     if(g_frames_fd<0)return;
+    const uint64_t frame=++g_frames_count;
     const uint64_t now=mono_us();
     const uint64_t wall=g_frames_last_us?now-g_frames_last_us:0;
     g_frames_last_us=now;
     g_frames_used+=(size_t)std::snprintf(g_frames_buf+g_frames_used,sizeof g_frames_buf-g_frames_used,"%llu\t%llu\n",(unsigned long long)frame,(unsigned long long)wall);
-    if(g_frames_used>sizeof g_frames_buf-64) { (void)!write(g_frames_fd,g_frames_buf,g_frames_used);g_frames_used=0; }
+    // force-stop 不运行收局钩子。每 64 帧落盘，最多缺末尾 63 帧。
+    if(!(frame%64) || g_frames_used>sizeof g_frames_buf-64) { (void)!write(g_frames_fd,g_frames_buf,g_frames_used);g_frames_used=0; }
+}
+static void frames_tsv() {
+    // 两条上屏路径共用文件，只有显式采集才串行化。独立编号，避免直连重复计入浮层帧数。
+    static std::atomic<int> enabled{-1};
+    int on=enabled.load(std::memory_order_relaxed);
+    if(on<0) {
+        const char *p=std::getenv("S2A_FRAMES_TSV");
+        on=p && *p;
+        enabled.store(on,std::memory_order_relaxed);
+    }
+    if(!on)return;
+    pthread_mutex_lock(&g_frames_lock);
+    frames_tsv_locked();
+    pthread_mutex_unlock(&g_frames_lock);
 }
 extern "C" void s2a_ohos_perf_present(void) {
     const uint64_t total=presented.fetch_add(1,std::memory_order_relaxed)+1;
     if(total==1) std::fprintf(stderr,"[OHOS] nnMain → 首帧上屏（自引擎加载）+%.1f ms\n",(mono_us()-g_boot_us)/1000.0);
-    frames_tsv(total);
+    frames_tsv();
     // No C++ runtime in the engine link: a function-local static guard would need __cxa_guard_*.
     static std::atomic<int> report{-1};
     int on=report.load(std::memory_order_relaxed);
@@ -364,6 +472,35 @@ extern "C" void s2a_ohos_perf_present(void) {
     if(context&&foreground) { auto info=game_scene(PLAYING,"game-frames-visible");int rc=scene(context,&info);std::fprintf(stderr,"[OHOS game hints] visible rendering scene=%d\n",rc); }
 #endif
     pthread_mutex_unlock(&mutex);
+}
+extern "C" void s2a_ohos_direct_frame_note(void) {
+    frames_tsv();
+    static std::atomic<bool> render_noted{false};
+    if (!render_noted.exchange(true)) {
+        s2a_ohos_perf_begin();
+    }
+    if (!first_frame.exchange(true)) {
+        const int rt = render_thread.load(std::memory_order_relaxed);
+        pthread_mutex_lock(&mutex);
+#if S2A_HAS_HMS_HINTS
+        if (context) {
+            if (rt > 0) {
+                g_config.gameRenderThreadId = rt;
+                g_config.gameKeyThreadIds[1] = rt;
+                configure(context, &g_config);
+            }
+            if (foreground) {
+                auto info = game_scene(PLAYING, "game-frames-visible");
+                int rc = scene(context, &info);
+                std::fprintf(stderr, "[OHOS game hints] visible rendering scene=%d\n", rc);
+            }
+        }
+#endif
+        pthread_mutex_unlock(&mutex);
+#if S2A_HAS_HMS_HINTS
+        if (g_perf_lib) game_perf_scene(g_perf_lib, initial_scene_fps);
+#endif
+    }
 }
 extern "C" void s2a_ohos_perf_foreground(int active) {
     pthread_mutex_lock(&mutex);foreground=active!=0;g_gtx_frames=0;

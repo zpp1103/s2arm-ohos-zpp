@@ -35,6 +35,7 @@ extern int rp_draw_test_c1_prewarmed(void);
 extern uint32_t rp_draw_test_ubf_cap(void);
 extern void rp_fr_perf_test_reset(void);
 extern void rp_present_test_hitch_reset(void);
+extern int rp_present_test_cpu_comparable(uint64_t prev, uint64_t cpu, int same_thread);
 
 static int g_headroom_flag = INT_MIN;
 static int g_pretouch_flag = INT_MIN;
@@ -402,6 +403,13 @@ int main(void) {
     test_ubf_headroom();
     test_c1_prewarm_and_touch();
     test_hitch_dq_line();
+    CHECK(rp_present_test_cpu_comparable(10, 30, 1));
+    CHECK(rp_present_test_cpu_comparable(10, 10, 1));
+    CHECK(!rp_present_test_cpu_comparable(0, 30, 1));
+    CHECK(!rp_present_test_cpu_comparable(10, 0, 1));
+    CHECK(!rp_present_test_cpu_comparable(10, 30, 0));
+    // 相同的线程标识，时钟倒退约 17 秒。无符号减法会给出超过 1e13 毫秒的假读数。
+    CHECK(!rp_present_test_cpu_comparable(18000000000ull, 1000000000ull, 1));
     if (g_fail) {
         fprintf(stderr, "【红】t_bind_dq_headroom：%d 项失败（共 %d 项检查）\n", g_fail, g_checks);
         return 1;

@@ -48,7 +48,7 @@ class PackLayoutTest(unittest.TestCase):
 
     def layout(self, table, alias, heap, fits, unbounded=False, android=True):
         probe = self.base / 'layout'
-        flags = ['-D__ANDROID__'] if android else []
+        flags = ['-D_GNU_SOURCE', '-D__ANDROID__'] if android else []
         subprocess.run([os.environ.get('CC', 'cc'), *flags, '-I' + str(REPO / 'runtime/src'), '-I' + str(REPO / 'runtime/include'),
                         str(REPO / 'android/tests/pack_layout_probe.c'), str(REPO / 'runtime/src/layout.c'),
                         '-o', str(probe)], check=True)

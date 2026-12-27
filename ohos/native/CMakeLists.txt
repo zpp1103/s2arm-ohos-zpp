@@ -7,6 +7,9 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL 
 endif()
 get_filename_component(S2A_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 include("${S2A_ROOT}/android/core-link/Runtime.cmake")
+# OHOS clang 15 parses arm_neon.h before the function-level target("sha2") attribute, so the
+# SHA2 intrinsics are only declared when the translation unit enables the crypto extension.
+set_source_files_properties("${S2A_ROOT}/runtime/src/s2a_sha256.c" PROPERTIES COMPILE_OPTIONS "-march=armv8-a+crypto")
 s2a_android_game_sources(S2A_CORE_SOURCES)
 # OHOS keeps the managed ABI but selects its bounded fresh-slot reader.
 list(REMOVE_ITEM S2A_CORE_SOURCES "${S2A_ROOT}/android/native/runtime/tracking/readonly_copy.c")
@@ -23,12 +26,19 @@ add_library(s2arm_ohos_native STATIC
 # 共享安卓源码里的 <android/log.h> / <sys/system_properties.h> 由鸿蒙兼容头接到 hilog / 环境变量。
 target_include_directories(s2arm_ohos_native BEFORE PRIVATE "${CMAKE_CURRENT_LIST_DIR}/compat_android")
 target_include_directories(s2arm_ohos_native PRIVATE
-    "${S2A_ROOT}" "${S2A_ROOT}/runtime/src" "${S2A_ROOT}/runtime/include" "${S2A_ROOT}/shared" "${S2A_ROOT}/android/native")
+    "${S2A_ROOT}" "${S2A_ROOT}/runtime/src" "${S2A_ROOT}/runtime/include" "${S2A_ROOT}/runtime/rewriter" "${S2A_ROOT}/shared" "${S2A_ROOT}/android/native")
 target_compile_features(s2arm_ohos_native PRIVATE c_std_11)
 target_compile_definitions(s2arm_ohos_native PRIVATE _GNU_SOURCE)
 target_compile_options(s2arm_ohos_native PRIVATE
     -Wall -Wextra -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
     -ffunction-sections -fdata-sections -fno-emulated-tls)   # SVC/VM 的线程变量在游戏线程热路径上，musl 有原生 TLS
+# Rewriter source fingerprint (same rule as android/core-link/Runtime.cmake): the runtime
+# NRO rewriter cache directory must not be shared across rewriter builds.
+file(SHA256 "${S2A_ROOT}/runtime/rewriter/rewriter.c" _s2a_c_hash)
+file(SHA256 "${S2A_ROOT}/runtime/rewriter/rewriter.h" _s2a_h_hash)
+string(SHA256 _s2a_rw_id "${_s2a_c_hash}${_s2a_h_hash}")
+string(SUBSTRING "${_s2a_rw_id}" 0 16 _s2a_rw_id)
+set_property(SOURCE "${S2A_ROOT}/android/native/nro_rewrite.c" APPEND PROPERTY COMPILE_DEFINITIONS "S2A_REWRITER_ID=\"${_s2a_rw_id}\"")
 set_target_properties(s2arm_ohos_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # HostApi/input/WSI lease and s2a_android_services_* are real integration inputs.
 # The final shared library links each exactly once, with --no-undefined.

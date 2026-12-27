@@ -67,6 +67,18 @@ namespace S2A.Services.Tests
             for (int i = 0; i < 32; i++) sum += S2AFsStreamPace.Account(ref s, a, i * 65536L, 65536, 0, F);
             Row("64 KB 连续读整个 2 MB 文件的等待合计", "0", sum.ToString());
 
+            // ⑦ ResolveRate 通用策略（零游戏程序号特判）与 0 速率放开
+            Row("默认速率（空 env）", "100000000", S2AFsStreamPace.ResolveRate(null).ToString());
+            Row("默认速率（空白 env）", "100000000", S2AFsStreamPace.ResolveRate("   ").ToString());
+            Row("env=100 设为 100 MB/s", "100000000", S2AFsStreamPace.ResolveRate("100").ToString());
+            Row("env=0/off/false 关闭限流", "0,0,0", $"{S2AFsStreamPace.ResolveRate("0")},{S2AFsStreamPace.ResolveRate("off")},{S2AFsStreamPace.ResolveRate("false")}");
+            Row("env=500 设为 500 MB/s", "500000000", S2AFsStreamPace.ResolveRate("500").ToString());
+            Row("非法 env 回退默认速率", "100000000", S2AFsStreamPace.ResolveRate("abc").ToString());
+            s = new S2AFsStreamPace.State();
+            sum = 0;
+            for (int i = 0; i < 100; i++) sum += S2AFsStreamPace.Account(ref s, a, i * 65536L, 65536, 0, F, 0);
+            Row("速率 0 时 64 KB 连续读 100 次等待合计", "0", sum.ToString());
+
             return bad == 0 ? 0 : 1;
         }
     }

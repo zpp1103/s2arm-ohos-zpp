@@ -520,10 +520,32 @@ namespace S2A.Services
             return ResultFs.HostFileDataCorrupted.Value;
         }
 
-        // 镜像文件里一段（IMG 的 RomFS 段 / 整个 .std）。≤ 64 KB 且不跨 128 KB 块的读先把整块读进 64 个槽之一（按块号取模，最多 8 MB，用到才分配）再拷：
-        //   安卓 .std 在共享存储（FUSE）上，每次读一趟进程间往返，游戏成串的小读改成一块一趟（#3038）。跨块或更大的读照原样直读进目标。
+        // 镜像文件里一段（IMG 的 RomFS 段 / 整个 .std）。≤ 64 KB 的读走 64 槽 128 KB 块缓存（按块号取模，最多 8 MB，用到才分配）再拷；
+        //   跨 128 KB 块边界的 ≤ 64 KB 读分两次单块读（绝不同时持两把槽锁，零死锁），避免非对齐 64 KB 顺序读穿透缓存。
         //   拷进目标前按游戏地址报一次写（同 Application.ReadViaBounce：目标页可能被写跟踪保护，读盘直写会 EFAULT，这里改成用户态拷贝，先报写再拷）。
         //   单测 --romfs-read-cache
+        internal readonly record struct ReadCacheStats(
+            long Reads,
+            long CachedReads,
+            long DirectReads,
+            long CrossReads,
+            long BlockLookups,
+            long BlockHits)
+        {
+            public double BlockHitPct => BlockLookups > 0 ? BlockHits * 100.0 / BlockLookups : 0.0;
+        }
+
+        internal static bool TryGetHandleRangeStats(IStorage storage, out ReadCacheStats stats)
+        {
+            if (storage is HandleRange hr)
+            {
+                stats = hr.GetStats();
+                return true;
+            }
+            stats = default;
+            return false;
+        }
+
         private sealed class HandleRange : IStorage
         {
             private const int BlkShift = 17;              // 128 KB aligned read-ahead blocks
@@ -533,16 +555,61 @@ namespace S2A.Services
             private const int SlotMask = Slots - 1;
             private const int CacheMaxRead = 65536;       // cache small/medium reads <= 64 KB to slash Android FUSE IPC
 
+            private static readonly bool StdStats = Environment.GetEnvironmentVariable("S2A_ROMFS_STATS") == "1";
+
             private readonly Microsoft.Win32.SafeHandles.SafeFileHandle _h; private readonly long _off, _len;
             private readonly object[] _locks = new object[Slots];
             private readonly long[] _slotBlk = new long[Slots];
             private readonly int[] _slotLen = new int[Slots];
             private readonly byte[][] _slotBuf = new byte[Slots][];
+            private long _statReads, _statCachedReads, _statDirectReads, _statCross;
+            private long _statBlockLookups, _statBlockHits;
+            private long _statReqBytes, _statIoBytes, _statTicks, _statLastReport;
 
             public HandleRange(Microsoft.Win32.SafeHandles.SafeFileHandle h, long off, long len)
             {
                 _h = h; _off = off; _len = len;
                 for (int i = 0; i < Slots; i++) { _locks[i] = new object(); _slotBlk[i] = -1; }
+            }
+
+            internal ReadCacheStats GetStats() => new(
+                Volatile.Read(ref _statReads),
+                Volatile.Read(ref _statCachedReads),
+                Volatile.Read(ref _statDirectReads),
+                Volatile.Read(ref _statCross),
+                Volatile.Read(ref _statBlockLookups),
+                Volatile.Read(ref _statBlockHits));
+
+            private void ReportStdStats(long ticks, int reqBytes, bool cached, bool cross)
+            {
+                long reads = Interlocked.Increment(ref _statReads);
+                if (cached) Interlocked.Increment(ref _statCachedReads);
+                else Interlocked.Increment(ref _statDirectReads);
+                if (cross) Interlocked.Increment(ref _statCross);
+                Interlocked.Add(ref _statReqBytes, reqBytes);
+                Interlocked.Add(ref _statTicks, ticks);
+                if (!StdStats) return;
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                long last = Volatile.Read(ref _statLastReport);
+                if (last == 0)
+                {
+                    Interlocked.CompareExchange(ref _statLastReport, now, 0);
+                    return;
+                }
+                if (now - last >= System.Diagnostics.Stopwatch.Frequency * 2 &&
+                    Interlocked.CompareExchange(ref _statLastReport, now, last) == last)
+                {
+                    long cachedN = Volatile.Read(ref _statCachedReads);
+                    long directN = Volatile.Read(ref _statDirectReads);
+                    long crossN = Volatile.Read(ref _statCross);
+                    long lookups = Volatile.Read(ref _statBlockLookups);
+                    long hits = Volatile.Read(ref _statBlockHits);
+                    double reqMb = Volatile.Read(ref _statReqBytes) / 1048576.0;
+                    double ioMb = Volatile.Read(ref _statIoBytes) / 1048576.0;
+                    double ms = Volatile.Read(ref _statTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    double hitPct = lookups > 0 ? hits * 100.0 / lookups : 0.0;
+                    Console.Error.WriteLine($"[S2A RomFS std] 读 {reads} 次（缓存路径 {cachedN}、直读 {directN}、跨块 {crossN}）、块查询 {lookups} 次（块命中 {hits} 次，{hitPct:0.0}%）、客体需求 {reqMb:0.0} MB、实际 pread {ioMb:0.0} MB、累计 {ms:0.0} ms");
+                }
             }
 
             private static unsafe void NotifyGuestWrite(Span<byte> destination)
@@ -555,47 +622,69 @@ namespace S2A.Services
                 }
             }
 
+            private Result ReadFromBlock(long blk, int inBlk, Span<byte> dst)
+            {
+                int slot = (int)(blk & SlotMask);
+                bool hit = true;
+                Interlocked.Increment(ref _statBlockLookups);
+                lock (_locks[slot])
+                {
+                    byte[] buf = _slotBuf[slot];
+                    if (_slotBlk[slot] != blk || buf == null)
+                    {
+                        hit = false;
+                        buf ??= (_slotBuf[slot] = new byte[BlkSize]);
+                        long blkFileOff = blk << BlkShift;
+                        long avail = (_off + _len) - blkFileOff;
+                        int want = (int)Math.Min(BlkSize, avail);
+                        int got = 0;
+                        while (got < want)
+                        {
+                            int n;
+                            try { n = RandomAccess.Read(_h, buf.AsSpan(got, want - got), blkFileOff + got); }
+                            catch (IOException e) { _slotBlk[slot] = -1; return SourceLost(e, "RomFS 镜像"); }
+                            if (n <= 0) break;
+                            got += n;
+                        }
+                        if (StdStats) Interlocked.Add(ref _statIoBytes, got);
+                        if (got < inBlk + dst.Length) { _slotBlk[slot] = -1; return ResultFs.OutOfRange.Value; }
+                        _slotBlk[slot] = blk;
+                        _slotLen[slot] = got;
+                    }
+                    else if (_slotLen[slot] < inBlk + dst.Length)
+                    {
+                        return ResultFs.OutOfRange.Value;
+                    }
+                    NotifyGuestWrite(dst);
+                    buf.AsSpan(inBlk, dst.Length).CopyTo(dst);
+                }
+                if (hit) Interlocked.Increment(ref _statBlockHits);
+                return Result.Success;
+            }
+
             public override Result Read(long offset, Span<byte> destination)
             {
                 if (offset < 0 || offset + destination.Length > _len) return ResultFs.OutOfRange.Value;
                 int len = destination.Length;
                 if (len == 0) return Result.Success;
+                long t0 = StdStats ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 long abs = _off + offset;
                 int inBlk = (int)(abs & BlkMask);
-                if (len <= CacheMaxRead && inBlk + len <= BlkSize)
+                if (len <= CacheMaxRead)
                 {
                     long blk = abs >> BlkShift;
-                    int slot = (int)(blk & SlotMask);
-                    lock (_locks[slot])
+                    if (inBlk + len <= BlkSize)
                     {
-                        byte[] buf = _slotBuf[slot];
-                        if (_slotBlk[slot] != blk || buf == null)
-                        {
-                            buf ??= (_slotBuf[slot] = new byte[BlkSize]);
-                            long blkFileOff = blk << BlkShift;
-                            long avail = (_off + _len) - blkFileOff;
-                            int want = (int)Math.Min(BlkSize, avail);
-                            int got = 0;
-                            while (got < want)
-                            {
-                                int n;
-                                try { n = RandomAccess.Read(_h, buf.AsSpan(got, want - got), blkFileOff + got); }
-                                catch (IOException e) { _slotBlk[slot] = -1; return SourceLost(e, "RomFS 镜像"); }
-                                if (n <= 0) break;
-                                got += n;
-                            }
-                            if (got < inBlk + len) { _slotBlk[slot] = -1; return ResultFs.OutOfRange.Value; }
-                            _slotBlk[slot] = blk;
-                            _slotLen[slot] = got;
-                        }
-                        else if (_slotLen[slot] < inBlk + len)
-                        {
-                            return ResultFs.OutOfRange.Value;
-                        }
-                        NotifyGuestWrite(destination);
-                        buf.AsSpan(inBlk, len).CopyTo(destination);
-                        return Result.Success;
+                        Result r = ReadFromBlock(blk, inBlk, destination);
+                        ReportStdStats(StdStats ? System.Diagnostics.Stopwatch.GetTimestamp() - t0 : 0, len, true, false);
+                        return r;
                     }
+                    int first = BlkSize - inBlk;
+                    Result r1 = ReadFromBlock(blk, inBlk, destination[..first]);
+                    if (r1.IsFailure()) return r1;
+                    Result r2 = ReadFromBlock(blk + 1, 0, destination[first..]);
+                    ReportStdStats(StdStats ? System.Diagnostics.Stopwatch.GetTimestamp() - t0 : 0, len, true, true);
+                    return r2;
                 }
                 for (int got = 0; got < len;)
                 {
@@ -605,13 +694,18 @@ namespace S2A.Services
                     {
                         // 目标是游戏内存、读盘期间页被写保护（#602，同 IndexedStorage 读镜像那条）：剩下的部分经宿主中转缓冲读、报一次写再拷
                         Span<byte> left = destination[got..];
-                        return LazyHostFile.ReadViaBounce(_h, left, abs + got, "RomFS 镜像", out long bounced) && bounced == left.Length
+                        Result br = LazyHostFile.ReadViaBounce(_h, left, abs + got, "RomFS 镜像", out long bounced) && bounced == left.Length
                             ? Result.Success : ResultFs.HostFileDataCorrupted.Value;
+                        if (StdStats) Interlocked.Add(ref _statIoBytes, bounced);
+                        ReportStdStats(StdStats ? System.Diagnostics.Stopwatch.GetTimestamp() - t0 : 0, len, false, false);
+                        return br;
                     }
                     catch (IOException e) { return SourceLost(e, "RomFS 镜像"); }
                     if (n <= 0) return ResultFs.OutOfRange.Value;
                     got += n;
                 }
+                if (StdStats) Interlocked.Add(ref _statIoBytes, len);
+                ReportStdStats(StdStats ? System.Diagnostics.Stopwatch.GetTimestamp() - t0 : 0, len, false, false);
                 return Result.Success;
             }
             public override Result GetSize(out long size) { size = _len; return Result.Success; }
@@ -619,6 +713,7 @@ namespace S2A.Services
             public override Result Flush() => Result.Success;
             public override Result SetSize(long size) => ResultFs.WriteUnpermitted.Value;
             public override Result OperateRange(Span<byte> outBuffer, OperationId operationId, long offset, long size, ReadOnlySpan<byte> inBuffer) => ResultFs.NotImplemented.Value;
+            public override void Dispose() { _h?.Dispose(); base.Dispose(); }
         }
 
         // 存储上的一段当成只读文件（重建虚拟 RomFS 时，IMG 里没被覆盖的文件）

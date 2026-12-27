@@ -771,7 +771,7 @@ void nvn_be_sub_begin(void) {
 #endif
     if (g_split_seg_thr > 0 && nvn_plat_flag("nvk_split", rp_split_draws) <= 0) g_split_seg_thr = 0;
     g_split_idle_pass_thr = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
-#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_split_pass_occ = nvn_plat_flag("nvk_split_pass_occ", 1) == 1;
 #endif
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动
@@ -862,7 +862,7 @@ static void sub_split_pass(void) {
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
     if (nd - g_split_base < (uint64_t)thr || !gpu_idle()) return;
     if (occ_cannot_resume()) return;
-#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(S2A_TEST_ANDROID_SPLIT)
     if (split_reserved(R)) { pf_add(RP_PERF_SPLIT_PASS_BLK_MID, 1); return; }
     // 安卓：交段会把这一遍按 LOAD 收掉、下一笔重开。多采样的存 / 载带宽、影子附件要整张拷回、当前目标还挂着
     //   待折清除（park_here）——沿用长遍切分的同一组排除；切分总数也和它共用每次提交的上限。
@@ -875,7 +875,7 @@ static void sub_split_pass(void) {
 #endif
     if (pass_cut_blocked(g_cmd)) return;
     pf_add(RP_PERF_SPLIT_PASS, 1);
-#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_pass_cuts++;
 #endif
     rp_pass_end(g_cmd);   // 只收通道，挂起的清除照旧留着折进之后的通道（同换目标处交段：sub_split）
@@ -2130,7 +2130,7 @@ static void ar_note(uint64_t t0, uint64_t t3) {
     t_ar_end = t3; t_ar_rep = rep;
 }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 #endif
 // 一次 NVN 队列提交（hle_nvn.c nvnQueueSubmitCommands）。跨队列停靠见 rp_xqueue.inc。
@@ -2143,7 +2143,7 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
 #if defined(__OHOS__)
     { static _Thread_local int said; if (!said) { said = 1; if (s2a_plat_thread_role) s2a_plat_thread_role("replay"); } }
 #endif
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
     static _Thread_local int t_sub_qos_set;
     if (!t_sub_qos_set) { t_sub_qos_set = 1; if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(-4); }
 #endif

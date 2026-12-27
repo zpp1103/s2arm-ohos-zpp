@@ -146,7 +146,7 @@ namespace S2A.Android.Aot
                 if (string.IsNullOrEmpty(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)))
                     Environment.SetEnvironmentVariable("HOME", state);
                 var configuration = new HostConfiguration(game, state,
-                    SystemLocale.Map(_host.Language) ?? SystemLanguage.AmericanEnglish,
+                    SystemLocale.Map(_host.Language) ?? SystemLanguage.SimplifiedChinese,
                     Region(_host.Region), _host.TimeZone, request->ConsoleMode == 1,
                     RuntimePlatform.CreateHostUi(error => Fatal(ServiceError.Host, error)),
                     MemoryBlock.ReserveShared);
@@ -161,6 +161,8 @@ namespace S2A.Android.Aot
                     throw new InvalidOperationException("Game provider lacks its clock or deterministic memory exports");
                 // 直连不建 GPU，震动库句柄要在这里接上，否则直连游戏全部没有手机震动。
                 S2A.Services.InputPump.FeedbackLibraryHandle = RuntimePlatform.LibraryHandle;
+                // 注册鸿蒙原生 H.264 解码器，否则游戏内 NVDEC 过场/教学视频回退为 UnavailableH264Decoder（绿屏/绿块）。
+                Ryujinx.Graphics.Nvdec.S2AVideoDecoders.H264 = static () => new OhosH264Decoder();
                 stage = ServiceError.Gpu;
                 if (direct == null)
                 {

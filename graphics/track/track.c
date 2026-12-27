@@ -186,6 +186,20 @@ static leaf_t *leaf_make(uintptr_t pn) {                      // 非信号路径
     atomic_store_explicit(&g_top[t], l, memory_order_release); return l;
 }
 static void sigsafe_hex(const char *tag, uint64_t v) { char b[192]; int n = 0; for (const char *t = tag; *t && n < 160; ) b[n++] = *t++; for (int i = 60; i >= 0; i -= 4) b[n++] = "0123456789abcdef"[(v >> i) & 15]; b[n++] = ' '; write(2, b, (size_t)n); }
+// 诊断 S2A_TRACK_FAULTDIAG=1（缺省关；高频重复缺页排查：同 tid 同 pc 的 SIGSEGV 每 1 ms 一条持续 17 s，处理器静默重执行）：
+// s2a_track_fault 每个返回点记分支号，同页第 1/2/10/100/1000/5000/20000 次缺页各打一行页快照。信号上下文：只用 write(2) 与静态数组，不分配不加锁。
+static int g_fdiag;   // 0 = 未读环境变量；1 = 关；2 = 开
+static _Atomic uint32_t g_fdiag_n[64];   // 按页号哈希的重复计数（冲突只影响打印次数，不影响判定）
+static void fault_diag(int branch, void *addr, int is_write, uintptr_t pn, leaf_t *l) {
+    if (!g_fdiag) { const char *e = getenv("S2A_TRACK_FAULTDIAG"); g_fdiag = e && *e == '1' ? 2 : 1; }
+    if (g_fdiag != 2) return;
+    uint32_t n = atomic_fetch_add(&g_fdiag_n[(pn * 2654435761u) >> 26 & 63], 1) + 1;
+    if (n != 1 && n != 2 && n != 10 && n != 100 && n != 1000 && n != 5000 && n != 20000) return;
+    sigsafe_hex("[track-fd] #", n); sigsafe_hex("br=", (uint64_t)branch); sigsafe_hex("w=", (uint64_t)is_write); sigsafe_hex("addr=", (uint64_t)(uintptr_t)addr);
+    if (l) { unsigned i = LI(pn); sigsafe_hex("st=", atomic_load(&l->state[i])); sigsafe_hex("lp=", atomic_load(&l->lastp[i])); sigsafe_hex("want=", atomic_load(&l->want[i])); sigsafe_hex("act=", atomic_load(&l->act[i])); sigsafe_hex("rej=", atomic_load(&l->reject[i])); sigsafe_hex("dirty=", atomic_load(&l->dirty[i])); }
+    else sigsafe_hex("leaf=none", 0);
+    write(2, "\n", 1);
+}
 // Apple 现有 Mach 权限查询；Android 缺页路径不查询 /proc/self/maps。
 #if defined(__APPLE__)
 static int kern_prot(uintptr_t pn) {
@@ -510,6 +524,7 @@ static void rfq_put(uintptr_t pn) {
 int s2a_track_fault(void *addr, int is_write) {
     if (!g_pg) return 0;
     uintptr_t pn = (uintptr_t)addr >> g_shift; leaf_t *l = leaf_of(pn);
+    fault_diag(0, addr, is_write, pn, l);   // 入口
     // 记账保护值只读一次（快照）：两条分支各读一次时，中间别的线程把页从 NONE 改成可读（rf_apply / 改保护 / 未同步放行的设回），
     // 第一条读到 NONE、第二条读到可读，两条都不成立，读缺页落到「非写缺页」返回 0 → 游戏崩（10-23 Mac 塞尔达 main+0x114a138，
     // 现场 lastp=1 kprot=1：页早已可读）。按同一份快照判：可读 = 别的线程已降，重执行；NONE = 不可读页被读
@@ -523,6 +538,7 @@ int s2a_track_fault(void *addr, int is_write) {
 #define LP_AT(k) lp
 #endif
     if ((g_rf || atomic_load(&g_rfm_any)) && !is_write && l && lp != PROT_NONE && (lp & PROT_READ)) {
+        fault_diag(1, addr, is_write, pn, l);
         atomic_fetch_add(&g_races, 1); return 1; }   // READFLUSH 并发：缺页时还不可读、处理时已被别的线程降为可读——重执行
 #ifdef S2A_TRACK_TEST
     if (s2a_track_test_hook2) s2a_track_test_hook2(pn);
@@ -536,10 +552,11 @@ int s2a_track_fault(void *addr, int is_write) {
             rfq_put(pn);   // 下次排空设回不可读
         }
         rf_hostread_bt();
+        fault_diag(2, addr, is_write, pn, l);
         if (atomic_fetch_add(&g_rf_hostread, 1) < 8) { sigsafe_hex("[track] READFLUSH：不可读页被宿主读 / 未改道，放成只读不回写 addr=", (uint64_t)(uintptr_t)addr); write(2, "\n", 1); }
         return 1;   // BUSY / 已被别的线程改：重执行
     }
-    if (!is_write || !l) { if (l) { sigsafe_hex("[track] 【红】非写缺页 addr=", (uint64_t)(uintptr_t)addr); sigsafe_hex("state=", atomic_load(&l->state[LI(pn)])); write(2, "\n", 1); } return 0; }
+    if (!is_write || !l) { if (l) { fault_diag(3, addr, is_write, pn, l); sigsafe_hex("[track] 【红】非写缺页 addr=", (uint64_t)(uintptr_t)addr); sigsafe_hex("state=", atomic_load(&l->state[LI(pn)])); write(2, "\n", 1); } return 0; }
     uint8_t st = atomic_load(&l->state[LI(pn)]);
     if (st == PG_RW) {
         // 过期缺页：写发生时页还只读，处理到这里别的线程已合法解开（并发写的缺页解开、Ryujinx 改不跟踪 reprotect RW、自愈）——重执行即可，
@@ -557,12 +574,14 @@ int s2a_track_fault(void *addr, int is_write) {
         if (mp(pn, PROT_READ | PROT_WRITE)) return 0;   // 自愈也升不了可写：交回，不空转
         atomic_fetch_or(&l->dirty[LI(pn)], (uint8_t)((1u << g_subs) - 1)); enqueue(l, pn);
 #else
+        fault_diag(4, addr, is_write, pn, l);
         // 不读 /proc/self/maps（信号上下文不能 open / 扫 maps）。先占 BUSY 再复核 lastp：
         // SetMemoryPermission 走 s2a_track_set_guest_protection，先占页再 mprotect，所以复核到落地
         // 之间外部改不了这页。
         uint8_t expected = PG_RW;
-        if (!atomic_compare_exchange_strong(&l->state[LI(pn)], &expected, PG_BUSY)) return 1;   // 别的线程已改：重执行按新状态走
+        if (!atomic_compare_exchange_strong(&l->state[LI(pn)], &expected, PG_BUSY)) { fault_diag(5, addr, is_write, pn, l); return 1; }   // 别的线程已改：重执行按新状态走
         if (atomic_load(&l->lastp[LI(pn)]) != (PROT_READ | PROT_WRITE)) {
+            fault_diag(6, addr, is_write, pn, l);
             // 外部改过（0xfe）/ 未知（0xff）：不升权。首次给过期信号一次重执行；再缺页说明客人
             // 真写了只读页，返回 0 后安卓 on_crash 会 _exit(128+sig)（不是回原信号处理函数）。
             atomic_store(&l->state[LI(pn)], PG_RW);
@@ -574,6 +593,7 @@ int s2a_track_fault(void *addr, int is_write) {
         // 处理到这里别的线程已合法解开」的过期缺页：第一次按竞争处理，不 mprotect、不报脏；
         // 同一页连续第二次才走自愈（同样的自愈在动森 / 塞尔达 10-21 每局误报过几到几十次）。
         if (atomic_fetch_add(&l->reject[LI(pn)], 1) == 0) {
+            fault_diag(7, addr, is_write, pn, l);
             atomic_store(&l->state[LI(pn)], PG_RW);
             atomic_fetch_add(&g_races, 1);
             return 1;
@@ -583,6 +603,7 @@ int s2a_track_fault(void *addr, int is_write) {
         if (s2a_track_test_heal_claim) s2a_track_test_heal_claim(pn);
 #endif
         mp(pn, PROT_READ | PROT_WRITE);
+        fault_diag(8, addr, is_write, pn, l);
         atomic_fetch_or(&l->dirty[LI(pn)], (uint8_t)((1u << g_subs) - 1));
         enqueue(l, pn);
         atomic_store(&l->state[LI(pn)], PG_RW);
@@ -590,6 +611,7 @@ int s2a_track_fault(void *addr, int is_write) {
 #endif
         return 1; }
     if (!unprotect(pn, (uint8_t)(1u << (((uintptr_t)addr & (g_pg - 1)) / SUB)), 0)) return 0;
+    fault_diag(9, addr, is_write, pn, l);
     atomic_fetch_add(&g_faults, 1); return 1;
 }
 

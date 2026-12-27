@@ -51,9 +51,17 @@ namespace S2A.Services.Tests
                 Check("块内小读（块 0 开头 16 字节）", "-1", Bad(0, 16).ToString());
                 Check("块内小读（同块再读，命中缓存）", "-1", Bad(100, 4000).ToString());
                 Check("块内 64 KB 整读", "-1", Bad(Blk + 1000, 65536).ToString());
-                Check("跨块读（走直读）", "-1", Bad(Blk - 10, 20).ToString());
+                Check("跨块读（走块缓存拆分）", "-1", Bad(Blk - 10, 20).ToString());
                 Check("大于 64 KB 的读（走直读）", "-1", Bad(3L * Blk + 5, 65537).ToString());
+                long crossBad = -1;
+                for (int i = 0; i < 32; i++)
+                {
+                    long b = Bad(Blk + 0x14200L + i * 65536L, 65536);
+                    if (b != -1) { crossBad = b; break; }
+                }
+                Check("非对齐 64 KB 连续顺序读 32 次（反复跨块）", "-1", crossBad.ToString());
                 long tail = (Size / Blk) * Blk;
+                Check("跨到尾块半块里读", "-1", Bad(tail - 1024, 2048).ToString());
                 Check("尾块半块里读到文件尾", "-1", Bad(Size - 300, 300).ToString());
                 Check("尾块开头读", "-1", Bad(tail, 64).ToString());
                 // ②
@@ -67,7 +75,7 @@ namespace S2A.Services.Tests
                     Random rnd = new(1000 + t);
                     for (int n = 0; n < 500; n++)
                     {
-                        int len = 1 + rnd.Next(8192);
+                        int len = 1 + rnd.Next(65536);
                         long off = (long)(rnd.NextDouble() * (Size - len));
                         long b = Bad(off, len);
                         if (b != -1) { System.Threading.Interlocked.Increment(ref bads); System.Threading.Interlocked.CompareExchange(ref firstBad, b, -1); }
@@ -76,6 +84,21 @@ namespace S2A.Services.Tests
                 Check("8 线程随机读 4000 次：不对的次数", "0", $"{bads}（首个 {firstBad}）".Replace($"（首个 -1）", ""));
                 // ④
                 Check("越界读回 OutOfRange", "True", ResultFs.OutOfRange.Includes(s.Read(Size - 4, new byte[8])).ToString());
+
+                // ⑤ 统计口径单测：块命中率分子分母必须同为块查询单位（跨块双命中不得 > 100%，直读不进块查询分母）
+                using IStorage st = RomFsIndex.OpenStd(path);
+                byte[] tmp16 = new byte[16];
+                byte[] tmpCross = new byte[20];
+                byte[] tmpBig = new byte[65537];
+                st.Read(0, tmp16);          // blk0 miss
+                st.Read(100, tmp16);        // blk0 hit
+                st.Read(Blk, tmp16);        // blk1 miss (warm blk1 for cross-hit)
+                st.Read(Blk - 10, tmpCross);// cross blk0+blk1 -> 2 block lookups, 2 block hits
+                st.Read(3L * Blk, tmpBig);  // >64KB direct read -> 0 block lookups
+                bool okStats = RomFsIndex.TryGetHandleRangeStats(st, out var stSnap);
+                Check("统计快照可读", "True", okStats.ToString());
+                Check("请求口径(reads/cached/direct/cross)", "5/4/1/1", $"{stSnap.Reads}/{stSnap.CachedReads}/{stSnap.DirectReads}/{stSnap.CrossReads}");
+                Check("块口径(lookups/hits/pct)", "5/3/60.0", $"{stSnap.BlockLookups}/{stSnap.BlockHits}/{stSnap.BlockHitPct:0.0}");
             }
             finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
             return failures == 0 ? 0 : 1;

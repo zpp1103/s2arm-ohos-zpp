@@ -139,6 +139,7 @@ negative no-compute 1 READ-AFTER-WRITE 'vkCmdDrawIndirect.*written by vkCmdDispa
 negative no-gstore 6 READ-AFTER-WRITE 'VK_SHADER_STAGE_VERTEX_BIT reads VkBuffer .*written by another vkCmdDraw'
 negative no-owed 7 WRITE-AFTER-READ 'VK_SHADER_STAGE_COMPUTE_BIT writes to VkBuffer .*read by vkCmdDraw'
 negative no-load 3 READ-AFTER-WRITE 'vkCmdBeginRenderPass.*reads the color aspect of attachment'
-negative clear-attach 8 READ-AFTER-WRITE 'VK_SHADER_STAGE_VERTEX_BIT reads VkImageView .*written by vkCmdEndRenderPass'
+# 新版 SyncVal 在 EndRenderPass 写入点同时列出子通道和附件 storeOp。
+negative clear-attach 8 READ-AFTER-WRITE 'VK_SHADER_STAGE_VERTEX_BIT reads VkImageView .*written (by vkCmdEndRenderPass|at the end of subpass [0-9]+ \(vkCmdEndRenderPass\) by the attachment storeOp)'
 negative allow-high 5 route 'route case=5 barriers=2 owed=1'
 exit "$failed"

@@ -27,6 +27,7 @@ void s2a_ohaudio_wake(s2a_ohaudio *);
 uint32_t s2a_ohaudio_space(s2a_ohaudio *);
 uint32_t s2a_ohaudio_write(s2a_ohaudio *, const void *, uint32_t bytes);
 void s2a_ohaudio_set_volume(s2a_ohaudio *, float volume);
+__attribute__((visibility("default"))) void s2a_ohaudio_set_master_volume(int percent);
 void s2a_ohaudio_stats(s2a_ohaudio *, struct s2a_ohaudio_stats *);
 void s2a_ohaudio_close(s2a_ohaudio *);
 #ifdef __cplusplus

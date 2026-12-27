@@ -41,7 +41,16 @@ namespace Ryujinx.HLE.HOS.Services.Settings
                 return ResultCode.LanguageOutOfRange;
             }
 
-            context.ResponseData.Write(SystemStateMgr.GetLanguageCode(languageIndex));
+            int mappedIndex = languageIndex switch
+            {
+                (int)SystemLanguage.Chinese when context.Device.System.State.DesiredSystemLanguage == SystemLanguage.SimplifiedChinese
+                    => (int)SystemLanguage.SimplifiedChinese,
+                (int)SystemLanguage.Taiwanese when context.Device.System.State.DesiredSystemLanguage == SystemLanguage.TraditionalChinese
+                    => (int)SystemLanguage.TraditionalChinese,
+                _ => languageIndex,
+            };
+
+            context.ResponseData.Write(SystemStateMgr.GetLanguageCode(mappedIndex));
 
             return ResultCode.Success;
         }

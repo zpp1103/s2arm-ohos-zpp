@@ -21,6 +21,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// gcc 16 把隐式函数声明升级为硬错误：vk 车道 run.sh 的宿主编译用 -std=c11
+// -D_POSIX_C_SOURCE=200809L，Arch glibc 2.42 在这组 feature-test 宏下不从 stdlib.h
+// 暴露 realpath（守卫在 _XOPEN_EXTENDED 一族），走到这里的局（--gs-core 及主套件）
+// 在 gcc 16 上必挂。三平台 bionic / musl / glibc 的 realpath 原型与此完全一致，
+// 显式声明与系统头重复声明按兼容重声明处理，不改变任何行为。
+extern char *realpath(const char *path, char *resolved);
+
 #include "../../../runtime/src/s2a_sha256.h"
 
 #define OL_MAGIC "S2APC1\n\0"

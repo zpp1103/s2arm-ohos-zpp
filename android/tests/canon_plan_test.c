@@ -29,7 +29,11 @@ static unsigned alloc_index, fail_at;
 #include "nvn_hmap.h"
 #include "direct/compile_request.h"
 #include "nvn/nvn_vk_driver_cache.h"
+#include "nvn/nvn_vk_gfx_warm.h"
 #include "s2a_sha256.h"
+
+static int device_lost;
+int nvn_gpu_vk_device_lost(void) { return device_lost; }
 
 static int stop_on_cleanup;
 static int shader_stopped(void) {
@@ -592,7 +596,7 @@ int main(int argc, char **argv) {
 
     put("pso_manifest.tsv", a);
     put("pso_late.tsv", a);
-    enum { NORMAL, TIME, LAST_TIME, CACHE, PARTIAL, STOP, FAILED, UNSUPPORTED, PENDING, OLD_LIMIT };
+    enum { NORMAL, TIME, LAST_TIME, CACHE, PARTIAL, STOP, LOST, FAILED, UNSUPPORTED, PENDING, OLD_LIMIT };
     for (int mode = NORMAL; mode <= OLD_LIMIT; ++mode) {
         p = begin(1);
         calls = errors = wall_warnings = 0;
@@ -602,20 +606,22 @@ int main(int argc, char **argv) {
         if (mode == OLD_LIMIT) p->late.wall_ns = 15000000000ull;
         if (mode == CACHE) receipt.live_bytes = NVK_DRIVER_CACHE_LIMIT() - NVK_DRIVER_CACHE_LIMIT() / 8;   // 正好到留 1/8 余量的线
         stop_on_cleanup = mode == STOP;
+        device_lost = mode == LOST;
         if (mode != PENDING) nvk_gfx_warm_build(p, 0);
+        if (mode == LOST) assert(!calls && "device loss must stop work before the driver call");
         receipt.partial = mode == PARTIAL;
         nvk_gfx_warm_finished(p);
         assert(p->complete == (mode == NORMAL || mode == UNSUPPORTED || mode == OLD_LIMIT));
         assert(p->late.budget_time == (mode == TIME) && p->late.cache_full == (mode == CACHE));
         assert(wall_warnings == (mode == TIME || mode == LAST_TIME) && errors == wall_warnings);
-        assert(p->late.stopped == (mode == STOP) && p->late.failed == (mode == FAILED || mode == PENDING));
+        assert(p->late.stopped == (mode == STOP || mode == LOST) && p->late.failed == (mode == FAILED || mode == PENDING));
         assert(p->late.unsupported == (mode == UNSUPPORTED));
         nvk_gfx_warm_end(p);
         receipt.live_bytes = 4096;
-        receipt.partial = stop_on_cleanup = reply = 0;
+        receipt.partial = stop_on_cleanup = device_lost = reply = 0;
         build_ns = 0;
     }
-    puts("PASS 60s admission, final overrun, cache, partial, stop, failure, unsupported, pending");
+    puts("PASS 60s admission, final overrun, cache, partial, stop, device loss, failure, unsupported, pending");
 
     char blended[868];
     row(blended, 1, 252, 1);

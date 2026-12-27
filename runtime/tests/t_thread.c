@@ -671,6 +671,18 @@ static void fp_arb(uint64_t arg) { (void)arg;
     uint64_t r[31] = {0x1234u, (uint64_t)&g_fp_lock, g_fp_h}; svc_thread(0x1A, r);   // 锁字 0（没人持有），对不上 0x1234 | 等待位
     atomic_store(&g_fp_rc, r[0]); atomic_store(&g_fp_done, 1);
     uint64_t e[31] = {0}; svc_thread(0x0A, e); }
+// ---- WaitForAddress 快路径（svc 0x34）：条件不满足时不拿全局锁 G、不改内存，直接回 R_BAD_STATE (0xEA01) ----
+static _Atomic uint32_t g_wfa_v32; static _Atomic uint64_t g_wfa_v64;
+static _Atomic int g_wfa_go, g_wfa_done, g_wfa_ready, g_wfa_type;
+static _Atomic uint64_t g_wfa_cmp, g_wfa_rc = 1;
+static void fp_wfa(uint64_t arg) { (void)arg;
+    atomic_store(&g_wfa_ready, 1);
+    while (!atomic_load(&g_wfa_go)) usleep(100);
+    int ty = atomic_load(&g_wfa_type);
+    uint64_t addr = ty == 3 ? (uint64_t)&g_wfa_v64 : (uint64_t)&g_wfa_v32;
+    uint64_t r[31] = {addr, (uint64_t)ty, atomic_load(&g_wfa_cmp), 0}; svc_thread(0x34, r);
+    atomic_store(&g_wfa_rc, r[0]); atomic_store(&g_wfa_done, 1);
+    uint64_t e[31] = {0}; svc_thread(0x0A, e); }
 // ---- Horizon 时间片轮转：优先级 59 的两条线程都只能用 0 号核，A 空转，B 等核 ----
 static _Atomic int g_hz_ready, g_hz_done, g_hz_stop;
 __attribute__((noinline)) static void hz_spin(uint64_t arg) { (void)arg;
@@ -2096,6 +2108,36 @@ int main(void) {
         if (!done) wait_flag(&g_fp_done, WAIT_LONG);   // 反证路径：放了 G 它才回来，等它收尾
         CHECK(done && atomic_load(&g_fp_rc) == 0, "锁字对不上时 ArbitrateLock 应不拿全局锁、持 G 期间照样回 0（%s，rc %#llx）",
               done ? "回来了" : "持 G 期间 30 秒没回（卡在全局锁上）", (unsigned long long)atomic_load(&g_fp_rc));
+    }
+    {
+        g_case = "WaitForAddress 快路径";
+        const struct { int ty; uint64_t cmp; const char *desc; } wfa_cases[] = {
+            {0, 10, "type=0 小于则等（10>=10）"},
+            {1, 10, "type=1 小于则减一再等（10>=10）"},
+            {2, 11, "type=2 相等则等（10!=11）"},
+            {3, 0x123456788ull, "type=3 64位相等则等"},
+        };
+        for (size_t ci = 0; ci < sizeof(wfa_cases) / sizeof(wfa_cases[0]); ci++) {
+            uint32_t wh = 0;
+            atomic_store(&g_wfa_v32, 10);
+            atomic_store(&g_wfa_v64, 0x123456789ull);
+            atomic_store(&g_wfa_type, wfa_cases[ci].ty);
+            atomic_store(&g_wfa_cmp, wfa_cases[ci].cmp);
+            atomic_store(&g_wfa_ready, 0);
+            atomic_store(&g_wfa_go, 0);
+            atomic_store(&g_wfa_done, 0);
+            atomic_store(&g_wfa_rc, 1);
+            spawn(fp_wfa, 0, &wh); wait_flag(&g_wfa_ready, WAIT_LONG); usleep(20000);
+            s2a_test_glock_hold(1); atomic_store(&g_wfa_go, 1);
+            int done = wait_flag(&g_wfa_done, 2000000000ull);
+            s2a_test_glock_hold(0);
+            if (!done) wait_flag(&g_wfa_done, WAIT_LONG);
+            uint32_t after32 = atomic_load(&g_wfa_v32);
+            CHECK(done && atomic_load(&g_wfa_rc) == 0xEA01 && after32 == 10,
+                  "WaitForAddress %s 应不拿全局锁、持 G 期间回 0xEA01 且不改内存（%s，rc %#llx，v32=%u）",
+                  wfa_cases[ci].desc, done ? "回来了" : "持 G 期间 2 秒没回（卡在全局锁上）",
+                  (unsigned long long)atomic_load(&g_wfa_rc), after32);
+        }
     }
     if (getenv("S2A_SCHED_HZ") || getenv("S2A_HZ_CORE")) {   // Horizon 核号 -2 / 时间片轮转（只在 S2A_HZ_CORE 开时跑；期望照 Ryujinx KThread.Initialize / KScheduler.RotateScheduledQueue）
         g_case = "Horizon 核号 -2 / 时间片轮转";

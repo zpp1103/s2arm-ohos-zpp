@@ -378,10 +378,6 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
 //   等同真机 ro 重新映射一份干净的数据段（iOS 的 remap_writable 是换块，同语义）
 int s2a_module_reset_writable(const char *what, const char *fixups, size_t fixups_len, const uint8_t *raw, size_t sz,
                               uint8_t *base, char *err, size_t n) {
-#if defined(__OHOS__)
-    (void)fixups; (void)fixups_len; (void)raw; (void)sz; (void)base;
-    return fail(err, n, ENOTSUP, "%s: signed modules are not reset in place", what);
-#else
     struct s2a_module_layout l;
     int e = s2a_module_layout_mem(fixups, fixups_len, what, &l, err, n);
     if (e) return e;
@@ -407,7 +403,6 @@ int s2a_module_reset_writable(const char *what, const char *fixups, size_t fixup
         if (zero_lo < hi) memset(base + zero_lo, 0, (size_t)(hi - zero_lo));
     }
     return 0;
-#endif
 }
 
 int s2a_module_map_path(const char *image, const uint64_t slot_off[S2A_KEY_N],

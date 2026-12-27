@@ -321,6 +321,20 @@ int s2a_android_fault_restore(void *pointer) {
     state->phase = IDLE;
     return 1;
 }
+// 诊断 S2A_TRACK_FAULTDIAG=1（缺省关；高频重复缺页排查）：同 pc 重复缺页第 1/2/10/100/1000/5000 次各记 pc/lr/addr/w/guest/ret。
+// 信号上下文：只用 write(2) 与静态数组。pc 按 (pc>>4) 哈希进 64 槽，冲突只影响打印次数。
+static _Atomic uint32_t g_fdx_n[64];
+static void fd_hex(const char *tag, uint64_t v) { char b[64]; int n = 0; for (const char *t = tag; *t && n < 32; ) b[n++] = *t++; for (int i = 60; i >= 0; i -= 4) b[n++] = "0123456789abcdef"[(v >> i) & 15]; b[n++] = ' '; write(2, b, (size_t)n); }
+static void fault_diag_x(int is_guest_pc, ucontext_t *uc, void *address, int wr, int result) {   // 参数名不能叫 write：会遮蔽 write(2)
+    static int on; if (!on) { const char *e = getenv("S2A_TRACK_FAULTDIAG"); on = e && *e == '1' ? 2 : 1; }
+    if (on != 2) return;
+    uint64_t pc = uc->uc_mcontext.pc, lr = uc->uc_mcontext.regs[30];
+    uint32_t n = atomic_fetch_add(&g_fdx_n[((pc >> 4) * 2654435761u) >> 26 & 63], 1) + 1;
+    if (n != 1 && n != 2 && n != 10 && n != 100 && n != 1000 && n != 5000 && n != 20000 && n != 100000) return;
+    fd_hex("[fault-fd] #", n); fd_hex("guest=", (uint64_t)is_guest_pc); fd_hex("w=", (uint64_t)wr); fd_hex("ret=", (uint64_t)(int64_t)result);
+    fd_hex("addr=", (uint64_t)(uintptr_t)address); fd_hex("pc=", pc); fd_hex("lr=", lr); fd_hex("tid=", (uint64_t)gettid());
+    write(2, "\n", 1);
+}
 int s2a_android_fault_handle(int signal, void *address, void *context, int is_guest_pc) {
     struct fault_state *state = current();
     uintptr_t handler_sp = (uintptr_t)&state;
@@ -357,10 +371,12 @@ int s2a_android_fault_handle(int signal, void *address, void *context, int is_gu
         // A page address is not a GPU-write generation. Retaining it after a
         // successful retry could bypass readback after the page is dirtied anew.
         int result = s2a_track_fault_guest(address, write, 0);
+        if (result == 1 && context) fault_diag_x(1, (ucontext_t *)context, address, write, result);   // 诊断：只记「重执行」分支（改道 2 / 交回 0 都不会风暴）
         if (result == 2) return s2a_android_fault_redirect(context, (uint64_t)address);
         return result == 0 || result == 1 ? result : -EPROTO;
     }
     int result = s2a_track_fault(address, write);
+    if (result == 1 && context) fault_diag_x(0, (ucontext_t *)context, address, write, result);
     return result == 0 || result == 1 ? result : -EPROTO;
 }
 // Entered by rt_sigreturn, never called from the dispatcher. The borrowed host

@@ -33,7 +33,18 @@ struct loss_candidate {
     enum loss_role role;
 };
 
+// 段可以没有任何程序行。首报 signal 和最后一条着色器记录不一定来自同一段。
+// 仅在报错时留值拷贝，解锁后不再访问队列里可能已经回收的段。
+enum { LOSS_SEGMENT_LIMIT = 32 };
+struct loss_segment_summary {
+    uint64_t signal;
+    enum loss_role role;
+    unsigned cmd, rows, truncated;
+};
+
 struct loss_snapshot {
+    struct loss_segment_summary segments[LOSS_SEGMENT_LIMIT];
+    unsigned nsegments, omitted;
     struct loss_candidate items[LOSS_SNAPSHOT_STAGES];
     unsigned nitems, accepted, uncertain, wsi, program_segments, truncated_segments, retired_segments;
     int truncated_log;
@@ -75,18 +86,33 @@ static void loss_put(struct loss_snapshot *dst, const struct loss_row *rows, uns
     }
 }
 
+static void loss_segment_note(struct loss_snapshot *dst, uint64_t signal, enum loss_role role,
+                              unsigned cmd, unsigned rows, unsigned truncated) {
+    if (dst->nsegments == LOSS_SEGMENT_LIMIT) {
+        dst->omitted++;
+        return;
+    }
+    dst->segments[dst->nsegments++] = (struct loss_segment_summary){signal, role, cmd, rows, truncated};
+}
+
 static void loss_capture(struct loss_snapshot *dst, const struct vk_segment *s, enum loss_role role) {
     if (role == LOSS_SUBMIT_UNCERTAIN) dst->uncertain++;
     else dst->accepted++;
     if (s->internal) dst->wsi++;
     const struct nvn_gpu_cmd_s *c = s->cmd;
-    if (!c || !c->loss_nprograms) return;
+    if (!c || !c->loss_nprograms) {
+        loss_segment_note(dst, s->signal, role, c != NULL, 0, 0);
+        return;
+    }
     dst->program_segments++;
     dst->truncated_segments += c->loss_programs_truncated;
     struct loss_row rows[LOSS_PROGRAMS_PER_SEGMENT * (NVN_GPU_SH_CS + 1)];
     int full = 0;
     unsigned n = loss_rows(c, s->signal, rows, sizeof rows / sizeof rows[0], &full);
-    loss_put(dst, rows, n, role);
+    unsigned before = dst->nitems;
+    if (n) loss_put(dst, rows, n, role);
+    unsigned logged = dst->nitems - before;
+    loss_segment_note(dst, s->signal, role, 1, logged, full || c->loss_programs_truncated || logged < n);
 }
 
 // 段正常退役（持 g_mu）：带程序的段留一份抄件进环。前一段在 GPU 上出错、到后一次提交才报丢设备时，报告靠它点到前一段
@@ -170,6 +196,7 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
     vk->loss_reported = 1;
     snap.nitems = snap.accepted = snap.uncertain = snap.wsi = snap.program_segments = snap.truncated_segments = snap.retired_segments = 0;
     snap.truncated_log = 0;
+    snap.nsegments = snap.omitted = 0;
     loss_capture(&snap, trigger, role);
     const struct vk_segment *submitting = atomic_load(&vk->submitting);
     if (submitting && submitting != trigger) loss_capture(&snap, submitting, LOSS_SUBMIT_UNCERTAIN);
@@ -182,7 +209,10 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
         if (k > vk->loss_recent_next || !r->n) continue;
         snap.retired_segments++;
         snap.truncated_segments += r->truncated;
+        unsigned before = snap.nitems;
         loss_put(&snap, r->rows, r->n, LOSS_RETIRED);
+        unsigned logged = snap.nitems - before;
+        loss_segment_note(&snap, r->rows[0].signal, LOSS_RETIRED, 1, logged, r->truncated || logged < r->n);
     }
     pthread_mutex_unlock(&g_mu);
 
@@ -195,10 +225,22 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
              (unsigned long long)trigger->wsi_seq, fault, snap.accepted, snap.uncertain, snap.wsi, snap.program_segments,
              snap.retired_segments, snap.truncated_segments, snap.truncated_log, snap.nitems);
     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
-
-    loss_driver_info(vk->dev);
+    extern void s2a_ohos_notify_device_lost(void) __attribute__((weak));
+    if (s2a_ohos_notify_device_lost) s2a_ohos_notify_device_lost();
 
     static const char *const roles[] = {"observed", "inflight", "submit-uncertain", "retired"};
+    for (unsigned i = 0; i < snap.nsegments; i++) {
+        const struct loss_segment_summary *s = &snap.segments[i];
+        snprintf(line, sizeof line, "device-lost segment role=%s signal=%llu cmd=%u rows=%u truncated=%u",
+                 roles[s->role], (unsigned long long)s->signal, s->cmd, s->rows, s->truncated);
+        nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+    }
+    if (snap.omitted) {
+        snprintf(line, sizeof line, "device-lost segments omitted=%u", snap.omitted);
+        nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+    }
+    loss_driver_info(vk->dev);
+
     static const char *const stages[] = {"vs", "fs", "gs", "tcs", "tes", "cs"};
     static const char hex[] = "0123456789abcdef";
     for (unsigned i = 0; i < snap.nitems; i++) {

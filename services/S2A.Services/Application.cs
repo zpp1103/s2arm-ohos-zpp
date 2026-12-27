@@ -143,6 +143,8 @@ namespace S2A.Services
 
             string romfs = Path.Combine(programDir, "romfs");
 
+            Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy.S2AFsStreamPace.Configure();
+
             string overlayDir = Path.Combine(programDir, "ui_overlay", "romfs");   // 界面布局覆盖层（RomFsIndex.OverlayFiles）：同路径读覆盖层那份
             string readLogAs = $"程序 {programIndex}";   // 诊断读记录（S2A_ROMFS_READLOG，RomFsIndex.ReadLog）里的来源名
 

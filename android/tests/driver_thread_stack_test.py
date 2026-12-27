@@ -44,6 +44,7 @@ PLAIN = {
     "guest_signal.c:probe_main": "信号探测",
     "host_ui_android.c:selftest_waiter": "自检等待",
     "logpull.c:logpull_main": "日志服务",
+    "nvn/backend_vulkan_memhold.inc:memhold_main": "按步分配、持有和释放设备内存，不创建管线",
     "nvn/backend_vulkan.c:plcw_main": "管线缓存数据写盘（vkGetPipelineCacheData，不编译）",
     "nvn/backend_vulkan.c:plcd_main": "管线缓存数据合并写盘（不编译）",
     "nvn/backend_vulkan.c:worker_main": "栅栏完成线程",

@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include <string.h>
@@ -1318,18 +1319,39 @@ static int rw_fault(uintptr_t a, int is_write, void *uc) {
     atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_OTHER], 1);
     return 0;
 }
+// 诊断 S2A_TRACK_FAULTDIAG=1（缺省关；高频重复缺页排查：同 tid 同 pc 的 SIGSEGV 每 1 ms 一条持续 17 s，本钩子认领后静默重执行）：
+// 每个返回点记分支号；同 pc 第 1/2/10/100/1000/5000/20000 次各打一行：addr / w / rw_on / 命中的 range 槽、页 state、gen、fault_mask、bit、release_page 返回值。信号上下文：只用 write(2) 与静态数组。
+static void nd_hex(const char *tag, uint64_t v) { char b[64]; int n = 0; for (const char *t = tag; *t && n < 32; ) b[n++] = *t++; for (int i = 60; i >= 0; i -= 4) b[n++] = "0123456789abcdef"[(v >> i) & 15]; b[n++] = ' '; write(2, b, (size_t)n); }
+static _Atomic uint32_t g_fd_n[64]; static _Atomic uint64_t g_fd_hits[10];
+static int fd_on(void) { static int on; if (!on) { const char *e = getenv("S2A_TRACK_FAULTDIAG"); on = e && *e == '1' ? 2 : 1; } return on == 2; }
+static void nd_diag(uint64_t pc, void *addr, int is_write, int rw, int nslot, const int *slot, const int *st, const uint64_t *gen, unsigned bit, int ret) {
+    uint32_t k = atomic_fetch_add(&g_fd_n[((pc >> 4) * 2654435761u) >> 26 & 63], 1) + 1;
+    atomic_fetch_add(&g_fd_hits[ret < 0 ? 0 : ret > 8 ? 9 : (unsigned)ret], 1);
+    if (k != 1 && k != 2 && k != 10 && k != 100 && k != 1000 && k != 5000 && k != 20000 && k != 100000) return;
+    nd_hex("[nvn-fd] #", k); nd_hex("pc=", pc); nd_hex("addr=", (uint64_t)(uintptr_t)addr); nd_hex("w=", (uint64_t)is_write); nd_hex("rw=", (uint64_t)rw); nd_hex("bit=", bit); nd_hex("ret=", (uint64_t)(int64_t)ret);
+    for (int j = 0; j < nslot; j++) { nd_hex("slot", (uint64_t)j); nd_hex("i=", (uint64_t)(int64_t)slot[j]); nd_hex("st=", (uint64_t)(int64_t)st[j]); nd_hex("gen=", gen[j]); }
+    write(2, "\n", 1);
+}
 // noinline：它和下面整条解保护链的栈帧只在换栈之后才分配（内联进 on_fault 就会在切栈前、原信号栈上占掉）
 __attribute__((noinline)) static int on_fault_body(void *addr, int is_write, void *uc) {
-    if (atomic_load(&g_rw_on)) { const int e = errno; const int t = rw_fault((uintptr_t)addr, is_write, uc); errno = e; if (t) return t > 0; }
-    if (!is_write) return 0;
+    const int diag = fd_on();
+    const uint64_t pc0 = diag ? rw_pc(uc) : 0;
+    if (diag) atomic_fetch_add(&g_fd_hits[9], 1);
+    if (atomic_load(&g_rw_on)) { const int e = errno; const int t = rw_fault((uintptr_t)addr, is_write, uc); errno = e; if (t) { if (diag) nd_diag(pc0, addr, is_write, 1, 0, NULL, NULL, NULL, 0, t); return t > 0; } }
+    if (!is_write) { if (diag) nd_diag(pc0, addr, is_write, 0, 0, NULL, NULL, NULL, 0, 0); return 0; }
     unsigned bit = fault_phase_bit(atomic_fetch_add(&g_fault_walks, 1));
     uintptr_t a = (uintptr_t)addr; int ours = 0, n = atomic_load(&g_nr);
+    int dslot[4], dst[4]; uint64_t dgen[4]; int dn = 0;
     for (int i = 0; i < n; i++) {
         range_t *r = rg(i);
-        if ((atomic_load(&r->fault_mask) & bit) && a >= r->base && a < r->end)
-            ours |= release_page(r, (a - r->base) >> g_shift, &g_faults);
+        if ((atomic_load(&r->fault_mask) & bit) && a >= r->base && a < r->end) {
+            uintptr_t p = (a - r->base) >> g_shift;
+            if (diag && dn < 4) { dslot[dn] = i; dst[dn] = (int)atomic_load(&r->state[p]); dgen[dn] = atomic_load(&r->gen[p]); dn++; }
+            ours |= release_page(r, p, &g_faults);
+        }
     }
     atomic_fetch_sub(&g_fault_walks, 1);
+    if (diag) nd_diag(pc0, addr, is_write, 0, dn, dslot, dst, dgen, bit, ours);
     return ours;
 }
 // ---- 缺页处理换栈 ----

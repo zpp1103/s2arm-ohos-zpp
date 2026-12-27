@@ -26,6 +26,7 @@
 //   · Stop / 停局唤醒并 join 全部后台线程，释放队列中尚未消费的着色器引用。
 
 #include "nvn/nvn_vk_pipe_demand.h"
+#include "nvn/nvn_vk_warm_backoff.h"
 #include "nvn/nvn_vk_thread.h"
 #include "../../../runtime/include/s2a_mono_wait.h"   // 单调钟等待（同目录其它文件同一写法，独立编译的单测不带 runtime/include）
 #include <sched.h>
@@ -98,6 +99,7 @@ struct gpl_warm_state {
     _Atomic size_t done_items;
     _Atomic size_t skip_dedup, skip_items;
     _Atomic size_t padded_pairs;
+    _Atomic uint64_t backoff_sleeps;   // nvk_warm_backoff_ms 开关开的退让睡眠次数（缺省 NVK_WARM_BACKOFF_DEFAULT_MS）
 
     // eff_mu 保护并发门和采样窗口。每次切档或开始重校都换代，只有降到单路才进入退避。
     int eff_limit, eff_active, eff_cooling;
@@ -188,8 +190,35 @@ static int gpl_warm_stopping(const struct gpl_warm_state *p) {
            (p->stopping && p->stopping(p->user));
 }
 
+static int gpl_warm_device_lost(void) {
+    int (*const lost)(void) = nvn_gpu_vk_device_lost;   // weak：只链子模块的宿主单测没有它
+    return lost ? lost() : 0;
+}
+
 static int gpl_warm_halting(const struct gpl_warm_state *p) {
-    return gpl_warm_stopping(p) || atomic_load_explicit(&p->budget_stop, memory_order_acquire);
+    return gpl_warm_stopping(p) ||
+           atomic_load_explicit(&p->budget_stop, memory_order_acquire) ||
+           gpl_warm_device_lost();
+}
+
+static int gpl_warm_pressure_active(void) {
+    int (*const active)(void) = nvn_gpu_vk_warm_pressure_active;   // weak：只链子模块的宿主单测没有它
+    return active ? active() : 0;
+}
+
+// nvk_warm_backoff_ms > 0：取下一份工作项前，压力窗口有效或首遇排队有需求时按该毫秒数循环退让。
+// 缺省取 NVK_WARM_BACKOFF_DEFAULT_MS（__OHOS__ 20，其它平台 0）；显式设 0 仍可关闭。
+// 每次睡前后都看停局；0 在任何分支都不睡。读数进 summary 的 backoff_sleeps。
+static void gpl_warm_backoff(struct gpl_warm_state *p) {
+    const int backoff_ms =
+        nvk_warm_backoff_clamp_ms(nvn_plat_flag("nvk_warm_backoff_ms", NVK_WARM_BACKOFF_DEFAULT_MS));
+    if (backoff_ms <= 0) return;
+    const struct timespec nap = {.tv_sec = 0, .tv_nsec = (long)backoff_ms * 1000000L};
+    while (!gpl_warm_halting(p) &&
+           (gpl_warm_pressure_active() || nvn_vk_pipe_demand_pending() > 0)) {
+        nanosleep(&nap, NULL);
+        atomic_fetch_add_explicit(&p->backoff_sleeps, 1, memory_order_relaxed);
+    }
 }
 
 static int gpl_warm_tsv_push(struct gpl_warm_state *p, const uint8_t key[2][8]) {
@@ -518,6 +547,8 @@ static void gpl_warm_build_tsv_item(struct gpl_warm_state *p, const struct gpl_w
 //   打起来首遇一直在排队又整体停住（20 分钟建 827/5355，首遇慢 213 次），配方没建、首遇更多、更建不了
 static void gpl_warm_build_canon(struct gpl_warm_state *p, size_t index) {
     if (gpl_warm_halting(p)) return;
+    gpl_warm_backoff(p);
+    if (gpl_warm_halting(p)) return;
     nvk_gfx_warm_build(p->canon, index);
     atomic_fetch_add_explicit(&p->canon_done, 1, memory_order_release);
 }
@@ -532,7 +563,8 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
     const size_t pairs = pp + tp;
     const char *src_tag = (pp && tp) ? "programs_v6+tsv" : pp ? "programs_v6" : tp ? "tsv_pairs" : p->canon_count ? "canon" : "none";
     const char *skip_reason = skip_override ? skip_override : (pairs == 0 && !p->canon_count ? "no_pairs" : "none");
-    const char *stop_reason = atomic_load_explicit(&p->budget_stop, memory_order_acquire) ? "blob_budget"
+    const char *stop_reason = gpl_warm_device_lost() ? "device_lost"
+                              : atomic_load_explicit(&p->budget_stop, memory_order_acquire) ? "blob_budget"
                               : gpl_warm_stopping(p) ? "stop" : "done";
 
     pthread_mutex_lock(&p->eff_mu);
@@ -553,7 +585,8 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
              "nvk gpl warm: src=%s pairs=%zu uniq_pre=%zu uniq_fs=%zu built_pre=%zu built_fs=%zu "
              "skip=%zu padded_pairs=%zu wall_ms=%.1f cap=%d workers_eff=%d eff=%.2f/%.2f "
              "blob_mb=%.1f budget_check_ms=%.1f rss_d=%.1f skip_reason=%s stop_reason=%s "
-             "warm_hit_pre=%llu warm_hit_fs=%llu warm_self_evict=%llu canon=%zu/%zu",
+             "warm_hit_pre=%llu warm_hit_fs=%llu warm_self_evict=%llu canon=%zu/%zu"
+             " backoff_sleeps=%llu",
              src_tag, pairs,
              atomic_load_explicit(&p->uniq_pre, memory_order_relaxed),
              atomic_load_explicit(&p->uniq_fs, memory_order_relaxed),
@@ -569,13 +602,14 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
              skip_reason, stop_reason,
              (unsigned long long)hit[0], (unsigned long long)hit[1],
              (unsigned long long)self_ev,
-             atomic_load_explicit(&p->canon_done, memory_order_acquire), p->canon_count);
+             atomic_load_explicit(&p->canon_done, memory_order_acquire), p->canon_count,
+             (unsigned long long)atomic_load_explicit(&p->backoff_sleeps, memory_order_relaxed));
     nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", msg);
     fprintf(stderr, "[s2a] %s\n", msg);
 }
 
 static void gpl_warm_on_all_workers_done(struct gpl_warm_state *p) {
-    if (gpl_warm_stopping(p) || (!atomic_load(&p->prog_pairs) && !atomic_load(&p->tsv_pairs))) {
+    if (gpl_warm_stopping(p) || gpl_warm_device_lost() || (!atomic_load(&p->prog_pairs) && !atomic_load(&p->tsv_pairs))) {
         gpl_warm_log_summary(p, NULL);
         return;
     }
@@ -607,6 +641,8 @@ static void *gpl_warm_worker_main(void *arg) {
     setpriority(PRIO_PROCESS, 0, 5);
     gpl_warm_thread_name("nvk-gpl-warm");
     for (;;) {
+        if (gpl_warm_halting(p)) break;
+        gpl_warm_backoff(p);   // prog_q / tsv_q / canon 取工作项前统一退让
         if (gpl_warm_halting(p)) break;
         // 首遇排队时整体等：只对 GPL 子库（只跑规范配方的池不等，见 gpl_warm_build_canon）
         while (!gpl_warm_halting(p) && !p->canon && nvn_vk_pipe_demand_pending() > 0) {
@@ -875,8 +911,9 @@ int nvk_gpl_warm_canon(struct nvk_gfx_warm_plan *plan, size_t count, int (*stopp
     if (!p) { shader_leave(); return 0; }
     p->canon = plan;
     p->canon_count = count;
-    // 路数取大核上限（不用 GPL 缺省 3）：配方原先预热线程自己也算一路，并池后预热线程只等，少一路就是少一路（12-18 真机 3 路比 4 路首遇慢 48 比 26）
-    p->workers_max = p->cap_w;
+    // 路数默认取大核上限（非 OHOS 缺省 0 沿用 cap_w；OHOS 缺省 2 路压低驱动编译内存峰值，可用 nvk_canon_warm_workers 覆盖）
+    p->workers_max = nvk_canon_warm_workers_resolve(
+        p->cap_w, nvn_plat_flag("nvk_canon_warm_workers", NVK_CANON_WARM_WORKERS_DEFAULT));
     p->sealed = 1;   // 没有边跑边送的 GPL 成对来源：取完配方就收工
     if (!gpl_warm_launch(p, 0)) {
         // 已有池只会是 GPL 池（GPL 设备上配方计划为空，见 nvn_gpu_vk_gfx_warm_supported），到这里是缺陷，响亮报

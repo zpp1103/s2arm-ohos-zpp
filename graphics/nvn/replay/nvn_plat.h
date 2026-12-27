@@ -92,9 +92,9 @@ int nvn_plat_flag(const char *name, int dflt);
 #else
 #define NVK_THIN_CLEAR_DEFAULT 0
 #endif
-// 通道外按绘制笔数交段：Android 缺省 64 笔，OHOS 缺省仍为 300 笔（要不要跟进由鸿蒙侧按真机读数定）。
-// 最后 16 个中间值留给落回和遮挡复位是正确性保护，各平台都生效（rp_exec.c sub_split），只有笔数按平台不同。
-// 宿主回放用例 t_nvn_replay 编 Android 笔数以覆盖提交边界；t_nvn_replay_split300 不带该宏，核非安卓缺省 300。
+// 通道外按绘制笔数交段：Android 64，其他平台 300。鸿蒙 64 笔在真机复测时出现过
+// device-lost，先恢复 300；通道内显卡空闲时仍按下方独立阈值交段。
+// 最后 16 个中间值留给落回和遮挡复位是正确性保护，各平台都生效（rp_exec.c sub_split）。
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
 #define NVK_SPLIT_DRAWS_DEFAULT 64
 #else

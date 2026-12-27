@@ -161,8 +161,8 @@ int s2a_loader_store64(uint64_t *where, uint64_t v) {
     prot_changed(lo, page);
     return e ? -1 : 0;
 }
-#elif defined(__ANDROID__)
-// 安卓同一语义（loader.c 安卓 s2a_nro_map 补绑）：页权限从 /proc/self/maps 读（tracking/platform.c s2a_track_platform_protection）；
+#elif (defined(__ANDROID__) || defined(__OHOS__))
+// 安卓/鸿蒙同一语义（loader.c s2a_nro_map 补绑）：页权限从 /proc/self/maps 读（tracking/platform.c s2a_track_platform_protection）；
 //   可写就直接写，只读的数据页经跟踪器同一钩子临时加写、写入、恢复，可执行页不写。导入表连续、一次补绑上千个槽落在少数几页：
 //   同一次补绑里按页记住权限（s2a_loader_store64_begin 清掉，每次 s2a_nro_map 补绑前调；补绑在 g_nro_mu 锁内、单线程）
 int s2a_track_platform_protection(uintptr_t address);
@@ -418,6 +418,14 @@ static void host_avail_report(void) {
 #else
 uint64_t s2a_host_mem_avail(void);   // 苹果平台实现 runtime/src/hostmem_apple.c（iPhone：离系统给本 App 的上限还剩多少；Mac：空闲 + 可回收页）
 static uint64_t host_avail(void) { return s2a_host_mem_avail(); }
+#if defined(__OHOS__)
+// 起局余量自检行（安卓分支同名函数的鸿蒙版，起局布局后 svc_mem.c 调用）：plat_ohos.c 的
+//   s2a_host_mem_avail 读 /proc/meminfo 的 MemAvailable、读不到回空闲页，这里只把口径打出来。
+static void host_avail_report(void) {
+    LOG("宿主余量口径：MemAvailable %llu MB（plat_ohos /proc/meminfo，读不到回空闲页）",
+        (unsigned long long)(s2a_host_mem_avail() >> 20));
+}
+#endif
 #endif
 // 这次之后要用到的总量 need 放得下就回 1（超过模拟的池、宿主给得了时扩池）
 static int pool_fits(uint64_t need, uint64_t *avail_out) {
@@ -807,7 +815,7 @@ uint64_t s2a_mem_init(const char *npdm) {
     if (g_npdm_ounce) { void s2a_guest_tick_hz_set(uint64_t); s2a_guest_tick_hz_set(31250000); LOG("NPDM 是 Switch 2 布局：系统计数器按 31.25 MHz"); }
     LOG("布局：程序号 %016llx 类型 %u SystemResourceSize %#llx｜别名 %#llx+%#llx 堆 %#llx+%#llx 栈 %#llx+%#llx TLS/IO %#llx+%#llx 可随机 %#llx+%#llx",
         (unsigned long long)g_program_id, t, (unsigned long long)sr, (unsigned long long)L.alias_base, (unsigned long long)L.alias_size, (unsigned long long)L.heap_base, (unsigned long long)L.heap_size, (unsigned long long)L.stack_base, (unsigned long long)L.stack_size, (unsigned long long)L.tlsio_base, (unsigned long long)L.tlsio_size, (unsigned long long)L.aslr_base, (unsigned long long)L.aslr_size);
-#if defined(__ANDROID__) && !defined(S2A_UNIT_TEST)
+#if (defined(__ANDROID__) || defined(__OHOS__)) && !defined(S2A_UNIT_TEST)
     host_avail_report();
 #endif
 #if !defined(__ANDROID__) && !defined(__OHOS__)
@@ -1352,6 +1360,26 @@ uint64_t s2a_idle_tick_est(uint64_t now, uint64_t busy, unsigned cores, _Atomic 
 // ---------- 报红 / 外部 ----------
 // 已接上的号、按语义回了失败码（堆区不够、句柄不是伪句柄、信息类型不认识）：打普通日志（每号首次与第 2^k 次），不进报红通道——
 //   gate.c s2a_svc_red 只留给分派里真没接的号（退出汇总「未实现系统调用」按它计；10-26 五款的「未实现 0x1」其实是堆区不够）
+#if defined(__OHOS__)
+// 宿主逐核累计空闲（/proc/stat 的 idle 字段，单位 USER_HZ）：仅鸿蒙编入——安卓 SELinux 必拒 /proc/stat（#3148，运行时必走估算）
+// 而宿主安卓单测编 svc_mem.c 带 -D__ANDROID__ 不带 __OHOS__，编入会引 os.c 的 s2a_guest_tick_hz（本测不链 os.c，链接必炸 P0-3）。
+// 读不到就报失败，不拿 0 冒充真值（GetInfo IdleTick 的语义是"该核累计空闲"）。
+static int s2a_host_cpu_idle_ticks(int core, uint64_t *idle_out) {
+    if (!idle_out || core < 0) return 0;
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return 0;
+    char line[256]; int got = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned cpu = 0;
+        if (sscanf(line, "cpu%u", &cpu) != 1) continue;   // 汇总行 "cpu " 没有编号，跳过
+        if ((int)cpu != core) continue;
+        unsigned long long user = 0, nice = 0, sys = 0, idle = 0;
+        if (sscanf(line, "cpu%*u %llu %llu %llu %llu", &user, &nice, &sys, &idle) == 4) { *idle_out = (uint64_t)idle; got = 1; }
+        break;
+    }
+    fclose(f); return got;
+}
+#endif
 static void svc_fail_log(int num, uint64_t rc, const char *why) {
     static _Atomic uint64_t n[0x100]; uint64_t k = atomic_fetch_add(&n[num & 0xff], 1) + 1;
     if (!(k & (k - 1))) LOG("系统调用 %#x 回 %#llx：%s（第 %llu 次）", num, (unsigned long long)rc, why, (unsigned long long)k);
@@ -2189,9 +2217,16 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
         if (page == 0x1000 && hi > lo && mprotect((void *)lo, hi - lo, PROT_NONE)) die("UnmapMemory mprotect errno=%d", errno);
         // 栈区仍是私有匿名（#1217 Q8：本卡不迁栈），MADV_FREE 在这里是有效的懒回收；
         // 返回值原先不检查，失败时会被当成回收成功。只报红并继续（语义上映射已解除）。
-        if (hi > lo && madvise((void *)lo, hi - lo, MADV_FREE))
-            LOG("【红】UnmapMemory madvise(MADV_FREE) errno=%d（%#llx+%#llx）", errno,
-                (unsigned long long)lo, (unsigned long long)(hi - lo));
+        if (hi > lo) {
+            int madv_rc = madvise((void *)lo, hi - lo, MADV_FREE);
+#if defined(__OHOS__)
+            // 鸿蒙内核没有 MADV_FREE（EINVAL）；页已 mprotect(PROT_NONE)，退回 MADV_DONTNEED 完成回收。
+            if (madv_rc && errno == EINVAL) madv_rc = madvise((void *)lo, hi - lo, MADV_DONTNEED);
+#endif
+            if (madv_rc)
+                LOG("【红】UnmapMemory madvise(MADV_FREE) errno=%d（%#llx+%#llx）", errno,
+                    (unsigned long long)lo, (unsigned long long)(hi - lo));
+        }
 #else
         // 完全落在区间内的整宿主页走已有的还页（换成不可访问的匿名占位，审计 P2-9）：原先只 madvise(MADV_FREE)，页仍映射读写，
         //   游戏再读「已解除」的栈读到旧内容、不缺页。盖不满一个宿主页的边缘不动（16 KB 宿主页连着邻居）
@@ -2751,11 +2786,24 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             if ((uint32_t)regs[2]) { regs[0] = 0xE401; regs[1] = 0; return 1; }
             if (sub != -1 && sub != core) { regs[0] = 0xE801; regs[1] = 0; return 1; }
 #if (defined(__ANDROID__) || defined(__OHOS__))
-            // 应用读不到逐核计时（/proc/stat 被 SELinux 拒）：累计空闲 = 系统计数 − 本进程用掉的处理器时间按客体核数均摊，只增不减。
-            //   原先回 0xF001，0100E67012924000 拿它当随机种子、拿到错误就自行中止（#3148）
-            static _Atomic uint64_t last; struct timespec cpu;
-            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
-            v = s2a_idle_tick_est(guest_tick(), s2a_ns_to_tick((uint64_t)cpu.tv_sec * 1000000000ull + (uint64_t)cpu.tv_nsec), (unsigned)s2a_thread_hw_cores(), &last); break;
+            // 宿主读得到 /proc/stat（仅鸿蒙；安卓 SELinux 必拒，#3148）时按该核累计空闲（USER_HZ）换成 guest 系统计数器：
+            //   该支路只在 __OHOS__ 编入，安卓（含只链 svc_mem.c 不链 os.c 的宿主单测）一律走下面的上游估算口径，不再跨编译单元引用 s2a_guest_tick_hz。
+            //   累计空闲 = 系统计数 − 本进程用掉的处理器时间按客体核数均摊，只增不减（部分客体程序拿它当随机种子、拿到错误就自行中止，所以不回 0xF001）
+#if defined(__OHOS__)
+            uint64_t idle = 0;
+            if (s2a_host_cpu_idle_ticks(core, &idle)) {
+                long hz = sysconf(_SC_CLK_TCK); if (hz <= 0) hz = 100;
+                v = (uint64_t)((double)idle * (double)s2a_guest_tick_hz() / (double)hz);
+            } else
+#endif
+            {
+                static _Atomic int logged;
+                if (!atomic_fetch_or(&logged, 1)) LOG("【黄】GetInfo IdleTick：宿主读不到 /proc/stat（errno %d），按本进程 CPU 时间估算回值", errno);
+                static _Atomic uint64_t last; struct timespec cpu;
+                clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
+                v = s2a_idle_tick_est(guest_tick(), s2a_ns_to_tick((uint64_t)cpu.tv_sec * 1000000000ull + (uint64_t)cpu.tv_nsec), (unsigned)s2a_thread_hw_cores(), &last);
+            }
+            break;
 #else
             natural_t nc = 0; processor_info_array_t info; mach_msg_type_number_t cnt; uint64_t idle = 0;
             if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &nc, &info, &cnt) == KERN_SUCCESS) {
