@@ -101,6 +101,10 @@ int nvn_vattr_must_cpu_decode(uint32_t fmt) __attribute__((weak));
 int nvn_vattr_cpu_decode(uint32_t fmt, const uint8_t *src, float out[4]) __attribute__((weak));
 int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) __attribute__((weak));
 int rp_buf_cpu_snapshot(uint64_t addr, uint64_t len, void *dst) __attribute__((weak));
+int rp_xq_gate_active(void) __attribute__((weak));
+int rp_xq_gate_try_release(void) __attribute__((weak));
+void rp_xq_gate_wait_early(void) __attribute__((weak));
+void rp_xq_gate_defer_copy(void *dst, const void *src, uint64_t len) __attribute__((weak));
 
 
 // SupportBuffer 里现在要填的字段（翻译器产物的布局；其余保持 0）
@@ -138,6 +142,7 @@ static uint32_t ubo_word(int st, unsigned reg, unsigned off) {
     if (st < 0 || st >= 6 || reg >= 16) return 0;
     const p_bind_buf *u = &rp_S.ubo[st][reg];
     if (!u->addr || (uint64_t)off + 4 > u->size || !rp_pool_find(u->addr + off, 4, NULL, NULL)) return 0;
+    if (rp_xq_gate_active && rp_xq_gate_active() && rp_xq_gate_wait_early) rp_xq_gate_wait_early();
     uint32_t h; memcpy(&h, (const void *)(uintptr_t)(u->addr + off), 4);
     return h;
 }
@@ -1220,6 +1225,14 @@ void rp_ub_fill_fence(uint64_t addr, uint64_t len) {
     if (hit) rp_perf_add(RP_PERF_UBO_FILL_WAIT_N, 1);   // 与关着时同口径：碰上相交、没填完的改内存次数
 }
 static int alloc_fill(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice *sl) {
+    if (src && rp_xq_gate_active && rp_xq_gate_active() && !(rp_xq_gate_try_release && rp_xq_gate_try_release()) && rp_xq_gate_defer_copy) {
+        const uint32_t align = caps_cached()->min_ubo_align ? caps_cached()->min_ubo_align : 256;
+        nvn_gpu_err err = {0};
+        nvn_gpu_rc rc = nvn_gpu_arena_alloc(c, n, align, sl, &err);
+        if (!nvn_gpu_ok(rc) || !sl->cpu) { arena_fail_detail(rc, &err, n); return 0; }
+        rp_xq_gate_defer_copy(sl->cpu, src, n);
+        return 1;
+    }
     if (n < UBF_MIN || !ubf_on() || ubf_is_hot(src)) return alloc_copy(c, n, src, sl);
     const uint32_t align = caps_cached()->min_ubo_align ? caps_cached()->min_ubo_align : 256;
     nvn_gpu_err err = {0};
@@ -2294,6 +2307,7 @@ static const char *uboa_snapshot(const nvn_gpu_layout_ent *e, int st, uint64_t *
         return "uniform_buffer_indirect_offset_outside";
     if (e->access & NVN_GPU_ACC_W) return "compute_storage_indirect_writable_unknown";
     if (!rp_buf_cpu_snapshot) return "uniform_buffer_not_host_readable";
+    if (rp_xq_gate_active && rp_xq_gate_active() && rp_xq_gate_wait_early) rp_xq_gate_wait_early();
     const int status = rp_buf_cpu_snapshot(ub->addr + e->src_off, sizeof *target, target);
     if (status > 0) return "uniform_buffer_gpu_pending";
     if (status == -1) return "uniform_buffer_unresolved";
@@ -2865,6 +2879,7 @@ struct rp_vertex_range { uint64_t first, last; };
 static int decode_read_source(uint64_t addr, uint64_t bytes, int index, const uint8_t **source,
                               const void *rec) {
     if (!rp_buf_cpu_read_source) return skip("vertex_cpu_decode_unavailable", rec);
+    if (rp_xq_gate_active && rp_xq_gate_active() && rp_xq_gate_wait_early) rp_xq_gate_wait_early();
     const int rc = rp_buf_cpu_read_source(addr, bytes, source);
     if (rc < 0) return skip(index ? "vertex_cpu_decode_index_range" : "vertex_cpu_decode_range", rec);
     if (rc > 0) return skip(index ? "vertex_cpu_decode_index_gpu_pending" : "vertex_cpu_decode_gpu_pending", rec);
@@ -3122,6 +3137,18 @@ static nvn_gpu_pipe_desc replay_pipe_desc(const struct rp_state *S, const struct
     if (pg->layer_sel) {   // 选层折叠：片元的「当前层」特化常量 1026 = 这一遍的层号（进管线键：每层一条管线）
         pd.st[NVN_GPU_SH_FS].nspec = 1;
         pd.st[NVN_GPU_SH_FS].spec[0] = (nvn_gpu_spec){.id = 1026, .type = NVN_GPU_SPEC_UINT, .bits = layer};
+    }
+    // 分层通道画 3D 颜色附件：附件层数 D 以保留特化常量 1027 进管线键，nvk 后端据此把顶点阶段写的越界层号回绕进 [0,D)
+    //   （NVN 硬件语义；Vulkan 分层通道把越界层丢掉，第 0 层没人写，见 nvk_layer_wrap.h）。只在程序写层号、附件里有层数 >1 的 3D 贴图时给。
+    if (pg->layer_out && !pg->layer_sel) {
+        for (int i = 0; i < rt->n && i < 8; i++) {
+            const tex_t *t = rt->color[i];
+            if (!t || !(colors >> i & 1) || t->d.target != NVN_TEXTURE_TARGET_3D || t->d.depth <= 1) continue;
+            nvn_gpu_stage_desc *vsd = &pd.st[NVN_GPU_SH_VS];
+            if (vsd->nspec < NVN_GPU_SPEC_MAX)
+                vsd->spec[vsd->nspec++] = (nvn_gpu_spec){.id = NVN_GPU_SPEC_ID_LAYER_WRAP, .type = NVN_GPU_SPEC_UINT, .bits = (uint32_t)t->d.depth};
+            break;
+        }
     }
     for (int i = 0; i < rt->n && i < 8; i++) { pd.cfmt[i] = rt->color[i] && (colors >> i & 1) ? rp_pass_color_format(rt, i) : 0; pd.lmap[i] = (uint8_t)i; }
     if (rt->depth && ds_att) {   // nvk_ds_none：通道没挂深度模板时管线也不带
@@ -5407,6 +5434,7 @@ cs_rebind:
         uint32_t dims[3];
         if (dp->ind) {
             if (rp_buf_gpu_write_pending(dp->ind, 12) != 0) { skip("compute_spill_indirect_gpu_written", rec); goto done; }
+            if (rp_xq_gate_active && rp_xq_gate_active() && rp_xq_gate_wait_early) rp_xq_gate_wait_early();
             memcpy(dims, (const void *)(uintptr_t)dp->ind, sizeof dims);
             // 同一份快照既决定分配大小，也交给 GPU 派发。原镜像可能有尚未执行的
             // 同步拷贝，不能从它的映射地址推断 GPU 最终读到的值。

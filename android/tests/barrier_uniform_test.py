@@ -11,6 +11,7 @@
 
 Modules are assembled word by word here (no shader compiler needed) and every expected
 output is written out by hand from the SPIR-V layout, never by running the implementation.
+另一侧守卫（维护方接手补）：wg_race 必须拒绝、wg_reads 照改；把头文件里的守卫判据改成 if (0) 另编一份，wg_race 必须被改写（守卫撤回负对照）。
 负对照（默认流程内）：把 harness 以 -DS2A_BARRIER_UNIFORM_NEGCTL 再编一份——改写调用被拿掉（修复撤回），
 同一条「audit=1 的模块必须被改写且 nfix==1」的正例断言必须变红；负对照不红即测试绿着失效。
 Needs a C compiler (PATH, or --cc).
@@ -23,6 +24,9 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+import sys
+sys.path.insert(0, str(ROOT / 'tools'))
+from mutate import need  # 全仓共用的变异锚点检查：锚点次数不对报「变异未打入」退 3
 P = argparse.ArgumentParser(description=__doc__)
 P.add_argument('--cc', default=shutil.which('cc') or shutil.which('clang'))
 A = P.parse_args()
@@ -81,7 +85,7 @@ WGWRITE = [*head(14)[:27],                # 头 0..26（到 %4 常量为止）
 *FUN,
            *op(2, 248, 8), *op(3, 247, 10, 0), *op(4, 250, 7, 9, 10),
            *op(2, 248, 9),
-           *op(5, 65, 13, 11, 12, 4),       # %13 = OpAccessChain %11 %12 %4（A 区共享访问链）
+           *op(5, 65, 11, 13, 12, 4),       # %13 = OpAccessChain %11 %12 %4（A 区共享访问链）
            *op(3, 62, 13, 4),               # OpStore %13 %4（A 区共享写）
            *BAR, *op(2, 249, 10),
            *op(2, 248, 10), *op(1, 253), *op(1, 56)]
@@ -92,6 +96,22 @@ TWO = [*head(13), *FUN,
        *op(2, 248, 10), *op(3, 247, 12, 0), *op(4, 250, 7, 11, 12),
        *op(2, 248, 11), *BAR, *op(2, 249, 12),
        *op(2, 248, 12), *op(1, 253), *op(1, 56)]
+
+# 另一侧（维护方接手补）：原机上条件为假的线程先跑完「合并块起到下一条 barrier」，真分支线程才越过屏障；提前后两段并发。
+# wg_race：真分支屏障之后读共享（%14 = load），合并块 %10 里写共享 → audit=1，改写拒绝（why 含「原机先后不同」）。
+def wg_mod(merge_tail):
+    return [*head(17)[:27], *op(4, 32, 11, 4, 3), *op(4, 59, 11, 12, 4), *head(17)[27:], *FUN,
+            *op(2, 248, 8), *op(3, 247, 10, 0), *op(4, 250, 7, 9, 10),
+            *op(2, 248, 9), *BAR,
+            *op(5, 65, 11, 13, 12, 4),       # %13 = OpAccessChain（C 区：屏障之后）
+            *op(4, 61, 3, 14, 13),           # %14 = OpLoad %3 %13（C 区读共享）
+            *op(2, 249, 10),
+            *op(2, 248, 10), *op(5, 65, 11, 15, 12, 4), *merge_tail, *op(1, 253), *op(1, 56)]
+WGRACE = wg_mod(op(3, 62, 15, 4))           # 合并块：OpStore %15 %4（F 区写共享）
+WGREADS = wg_mod(op(4, 61, 3, 16, 15))      # 合并块：%16 = OpLoad %3 %15（F 区只读）→ 读读不冲突，照改
+_sm = WGREADS.index(3 << 16 | 247); _bar = next(i for i in range(len(WGREADS)) if WGREADS[i:i + 4] == BAR)
+assert WGREADS[_sm:_sm + 3] == op(3, 247, 10, 0) and _bar == _sm + 3 + 4 + 2   # selmerge 3 + branchcond 4 + %9 label 2
+WGREADS_HOIST = WGREADS[:_sm] + BAR + WGREADS[_sm:_bar] + WGREADS[_bar + 4:]
 
 TRUNCATED = [[], [MAGIC, VER, 0, 11, 0], [0x11111111, VER, 0, 11, 0]]
 
@@ -187,10 +207,35 @@ with tempfile.TemporaryDirectory(prefix='s2a-barrier-uniform-') as tmp:
             ('no_barrier', NOB, 0, '没有 barrier'),
             ('barrier_in_loop', LOOP, 1, '循环'),
             ('wg_write_before_barrier', WGWRITE, 1, '共享内存'),
-            ('two_nonuni_barriers', TWO, 2, '多条 barrier 不支配出口')):
+            ('two_nonuni_barriers', TWO, 2, '多条 barrier 不支配出口'),
+            ('wg_race_after_merge', WGRACE, 1, '原机先后不同')):
         audit, nfix, onw, why, rc, got = run(exe, 'rw1', words, d)
         if rc or audit != want_audit or nfix != 0 or onw != len(words) or want_why not in why or got != words:
             fail('%s: rc=%s audit=%s(want %d) nfix=%s onw=%s(want %d) why=%s 原样=%s' % (name, rc, audit, want_audit, nfix, onw, len(words), why, got == words)); fails += 1
+
+    # 读读不冲突：屏障之后读共享、合并块也只读 → 照常提前（逐字对上手算期望）
+    audit, nfix, onw, why, rc, got = run(exe, 'rw1', WGREADS, d)
+    if rc or (audit, nfix) != (1, 1) or got != WGREADS_HOIST:
+        fail('wg_reads_both_sides: rc=%s audit=%s nfix=%s why=%s 输出逐字比对=%s' % (rc, audit, nfix, why, got == WGREADS_HOIST)); fails += 1
+
+    # 负对照（另一侧守卫撤回）：头文件里把这条判据改成 if (0) 另编一份，wg_race 必须被改写（=守卫拿掉就红）
+    hdr = (ROOT / 'android/native/nvn/nvn_vk_barrier_uniform.h').read_text(encoding='utf-8')
+    guard = 'if ((cacc == 2 && facc) || (facc == 2 && cacc)) {'
+    need(hdr, guard, '另一侧守卫判据')
+    if True:
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        gd = d / 'noguard'; gd.mkdir()
+        (gd / 'nvn_vk_barrier_uniform.h').write_text(hdr.replace(guard, 'if (0) {'), encoding='utf-8')
+        (gd / 'check.c').write_text(HARNESS)
+        exe_ng = gd / 'check.exe'
+        subprocess.run([A.cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-variable', '-Wno-unused-but-set-variable',
+                        '-I' + str(gd), str(gd / 'check.c'), '-o', str(exe_ng)], check=True)
+        audit, nfix, onw, why, rc, got = run(exe_ng, 'rw1', WGRACE, d)
+        if rc or nfix != 1 or got == WGRACE:
+            fail('另一侧守卫负对照不红：判据拿掉后 wg_race 仍没被改写（rc=%s nfix=%s why=%s），测法看不出守卫' % (rc, nfix, why)); fails += 1
+        else:
+            print('负对照：另一侧守卫拿掉后 wg_race 被改写（nfix=1），带守卫拒绝——守卫有效')
+        print('【负对照结束】', flush=True)
 
     # 截断输入不炸（不建设备、不跑驱动）。
     for i, words in enumerate(TRUNCATED):
@@ -199,6 +244,7 @@ with tempfile.TemporaryDirectory(prefix='s2a-barrier-uniform-') as tmp:
             fail('truncated[%d]: harness rc=%s' % (i, rc)); fails += 1
 
     # ---- 负对照：修复撤回（-DS2A_BARRIER_UNIFORM_NEGCTL），同一条正例断言必须变红 ----
+    print('【负对照开始】', flush=True)
     exe_neg = d / 'check_neg.exe'
     compile_harness(d, exe_neg, negctl=True)
     audit, nfix, onw, why, rc, got = run(exe_neg, 'rw1', POS, d)
@@ -206,6 +252,7 @@ with tempfile.TemporaryDirectory(prefix='s2a-barrier-uniform-') as tmp:
         fail('负对照不红：撤回修复后正例断言仍通过，测试绿着失效'); fails += 1
     else:
         print('负对照：撤回修复（NEGCTL 编译）后，正例断言「nfix==1 且输出=改写结果」红（实测 rc=%s nfix=%s audit=%s 模块未被改写=%s）' % (rc, nfix, audit, got == POS))
+    print('【负对照结束】', flush=True)
 
 print('barrier_uniform: %s' % ('FAIL %d' % fails if fails else 'all checks passed'))
 raise SystemExit(1 if fails else 0)

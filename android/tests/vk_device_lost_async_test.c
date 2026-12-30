@@ -21,9 +21,34 @@ static struct nvn_gpu_shader_s shader;
 static unsigned calls, failures, reports, rows, segments;
 enum { SUBMIT_LOSS, FENCE_LOSS, ENQUEUE_DURING_CALL, EMPTY_SUBMIT };
 static int scenario;
+static unsigned query_calls, query_logs, work_logs;
+#undef vkGetQueryPoolResults
+VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice d, VkQueryPool q, uint32_t first, uint32_t count,
+                                                     size_t bytes, void *data, VkDeviceSize stride, VkQueryResultFlags flags) {
+    query_calls++;
+    if (first || count != 2 || stride != 16 || bytes != 32 ||
+        flags != (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)) {
+        failures++;
+        return VK_ERROR_UNKNOWN;
+    }
+    uint64_t values[4] = {11, 1, 0, 0};
+    memcpy(data, values, sizeof values);
+    return VK_NOT_READY;
+}
 
 int nvn_plat_flag(const char *name, int fallback) { return fallback; }
 void nvn_plat_log(int level, const char *cls, const char *line) {
+    if (strstr(line, "qr=1 可用=1/0")) {
+        if (strstr(line, "signal=4294967303 wsi_seq=0")) query_logs++;
+    }
+    if (strstr(line, "device-lost work ")) {
+        if (scenario != EMPTY_SUBMIT || !strstr(line, "role=submit-uncertain signal=3 tracked=1 recs=5 ops=0000004000000006 ") ||
+            !strstr(line, "refs=7 newimg=2 reports=1")) {
+            fprintf(stderr, "FAIL: wrong segment work %s\n", line);
+            failures++;
+        }
+        work_logs++;
+    }
     if (strstr(line, "device-lost first ")) {
         const char *scope = (scenario == SUBMIT_LOSS || scenario == EMPTY_SUBMIT) ? "accepted_unretired=0 submit_uncertain=1 " : "accepted_unretired=2 submit_uncertain=1 ";
         reports++;
@@ -118,7 +143,25 @@ int main(void) {
     cmd[1].loss_programs_truncated = 1;
     loss_retire_locked(&g, &seg[1]);
     cmd[3].loss_nprograms = 0;
+    // 同一句柄上轮有填充。本轮只有屏障、复制、时间戳，不能带入旧操作。
+    g_nvn_diag = NVN_DIAG_GPUTIME;
+    VkCommandBuffer cb = cmd[3].cb = (VkCommandBuffer)(uintptr_t)73;
+    pd_register_val(cb, 0);
+    DQ_PD(OP_vkCmdFillBuffer);
+    pd_unregister(cb);
+    pd_register_val(cb, 0);
+    DQ_PD(OP_DQ_BEGIN_CMD);
+    DQ_PD(OP_vkCmdPipelineBarrier);
+    DQ_PD(OP_vkCmdCopyBuffer);
+    DQ_PD(OP_vkCmdWriteTimestamp);
+    DQ_PD(OP_DQ_END_CMD);
+    cmd[3].nrefs = 7;
+    cmd[3].n_newimg = 2;
+    cmd[3].report_count = 1;
     device_loss_report(&g, &seg[3], LOSS_SUBMIT_UNCERTAIN);
+    pd_unregister(cb);
+    g_nvn_diag = 0;
+    if (work_logs != 1) { fprintf(stderr, "FAIL: empty segment work logs=%u\n", work_logs); failures++; }
     if (reports != 1 || segments != 12 || rows) {
         fprintf(stderr, "FAIL: empty trigger reports=%u segments=%#x rows=%#x\n", reports, segments, rows);
         failures++;
@@ -142,6 +185,16 @@ int main(void) {
     for (int i = 0; i < LOSS_SEGMENT_LIMIT; i++) loss_capture(&snap, &empty, LOSS_INFLIGHT);
     if (snap.nsegments != LOSS_SEGMENT_LIMIT || snap.omitted != 2 || snap.accepted != LOSS_SEGMENT_LIMIT + 2) {
         fprintf(stderr, "FAIL: segment omission must preserve accepted count\n");
+        failures++;
+    }
+    // 栅栏成功后查询末尾时间戳仍不可用。诊断须注明原段，不能改取数方式或补等。
+    struct nvn_gpu_cmd_s stamp = {.gtq = (VkQueryPool)(uintptr_t)1, .gt_commit_ns = now_ns()};
+    struct vk_segment timed = {.cmd = &stamp, .signal = UINT64_C(4294967303)};
+    g.gt_bits = 64;
+    g.gt_period = 1.0;
+    uint64_t adpf_ns = 0;
+    if (gpu_time_take(&timed, 0, &adpf_ns) || stamp.gt_ok || query_calls != 1 || query_logs != 1) {
+        fprintf(stderr, "FAIL: unavailable query calls=%u attributed=%u\n", query_calls, query_logs);
         failures++;
     }
     free(g.submitted);

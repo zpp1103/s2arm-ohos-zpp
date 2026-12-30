@@ -563,6 +563,18 @@
       "reason": "OpenSSH 算法 / 扩展名的命名约定（如 ssh -c aes128-gcm@openssh.com），不是邮箱。"
     },
     {
+      "id": "credits_contributor_login_imariohiro",
+      "categories": [
+        "compliance_copy"
+      ],
+      "paths": [
+        "launchers/macos/Branding/contributors.json"
+      ],
+      "regex": "(?i)mario",
+      "line_regex": "^\\s*\"(?:login|name)\": \"imariohiro\",?\\s*$",
+      "reason": "致谢名单里同一个贡献者账号名（同 readme_contributor_login_imariohiro）：只放整行正好是这个账号的 login / name，名单里别的字照拦。"
+    },
+    {
       "id": "readme_contributor_login_imariohiro",
       "categories": [
         "compliance_copy"
@@ -666,6 +678,11 @@
       "launchers/macos/adapter/Sources/S2ArmAppleAdapter/Resources/*.json",
       "android/tests/devprofiles/*.policy.golden",
       "android/app/src/main/assets/touch-layouts/*.json",
+      "ohos/app/AppScope/resources/base/element/*.json",
+      "ohos/app/AppScope/resources/base/media/*.svg",
+      "ohos/app/entry/src/main/resources/base/element/*.json",
+      "ohos/app/entry/src/main/resources/base/media/*.svg",
+      "ohos/app/entry/src/main/resources/base/profile/*.json",
       "android/cpatch/gfx/*/*.pchtxt",
       "launchers/windows/launcher/App/Assets/Fonts/*.txt",
       "launchers/linux/third_party/usbmuxd/*.rules",

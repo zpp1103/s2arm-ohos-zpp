@@ -29,7 +29,8 @@ int main(int argc, char** argv) {
   const char* sj = getenv("S2A_REWRITE_SIGNED_JT");
   const char* acq = getenv("S2A_REWRITE_ACQ");
   const char* rel = getenv("S2A_REWRITE_REL");
+  const char* x18r = getenv("S2A_REWRITE_X18_RENAME");
   s2a_rewrite_options options = {!cut || strcmp(cut, "0") != 0, sj && !strcmp(sj, "1"), acq && !strcmp(acq, "0"),
-                                 rel && !strcmp(rel, "0")};
+                                 rel && !strcmp(rel, "0"), x18r && !strcmp(x18r, "0")};
   return s2a_rewrite_files_with_options(&r, &options, stdout);
 }

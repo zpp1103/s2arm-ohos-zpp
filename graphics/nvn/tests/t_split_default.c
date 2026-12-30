@@ -10,7 +10,9 @@
 _Static_assert(NVK_SPLIT_DRAWS_DEFAULT == T_EXPECT_SPLIT, "交段笔数缺省值与期望不符");
 #if defined(__OHOS__)
 _Static_assert(NVK_SPLIT_IDLE_PASS_DEFAULT == 64, "鸿蒙仍需保留通道内空闲交段");
+_Static_assert(NVK_SPLIT_PASSES_DEFAULT == 48 && NVK_SPLIT_PASSES_WAIT_DEFAULT == 1, "鸿蒙缺省按 48 通道切段并限 1 段在途");
 #else
 _Static_assert(NVK_SPLIT_IDLE_PASS_DEFAULT == 0, "其余平台缺省不在通道内空闲交段");
+_Static_assert(NVK_SPLIT_PASSES_DEFAULT == 0 && NVK_SPLIT_PASSES_WAIT_DEFAULT == 0, "其余平台缺省关闭按通道数切段");
 #endif
 int main(void) { return 0; }

@@ -94,6 +94,21 @@ static void bun_dirty_funcs(const uint32_t *w, uint32_t nw, uint32_t bound, cons
     }
 }
 
+// 一条指令对 Workgroup 内存的访问：0 不碰，1 只读（读 / 访问链），2 写（写 / 原子 / 调脏函数 / 认不出的指针，一律按写算）
+static int bun_wg_acc(const uint32_t *w, uint32_t nw, uint32_t bound, const uint8_t *wg, const uint8_t *other, const uint8_t *is_ptr,
+                      const uint8_t *fdirty, uint32_t p) {
+    const uint32_t wc = w[p] >> 16, op = w[p] & 65535;
+    int r;
+    if (op == BUN_OpStore && wc == 3) return bun_ptr_wg(w, nw, bound, wg, other, is_ptr, w[p + 1], 0) ? 2 : 0;
+    if ((op == BUN_OpLoad || op == BUN_OpAccessChain || op == BUN_OpInBoundsAccessChain) && wc >= 4) {
+        r = bun_ptr_wg(w, nw, bound, wg, other, is_ptr, w[p + 3], 0); return r > 0 ? 1 : r < 0 ? 2 : 0;
+    }
+    if (op >= BUN_OpAtomicLoad && op <= BUN_OpAtomicXor && wc >= 4)
+        return bun_ptr_wg(w, nw, bound, wg, other, is_ptr, w[p + (op == BUN_OpAtomicStore ? 1 : 3)], 0) ? 2 : 0;
+    if (op == BUN_OpFunctionCall && wc >= 4 && w[p + 3] < bound && fdirty[w[p + 3]]) return 2;
+    return 0;
+}
+
 static uint32_t *bun_run(const uint32_t *w, uint32_t nw, int mode, uint32_t *onw, uint32_t *nfix, const char **why, int *audit) {
     *onw = nw; *nfix = 0; *why = "";
     if (audit) *audit = -1;
@@ -260,6 +275,31 @@ static uint32_t *bun_run(const uint32_t *w, uint32_t nw, int mode, uint32_t *onw
                 } else if (op == BUN_OpFunctionCall && wc >= 4 && w[p + 3] < bound && fdirty[w[p + 3]]) {
                     *why = "barrier 之前的分支里调用了碰共享内存的函数"; goto done;
                 }
+            }
+        }
+        // 另一侧：原机（BAR.SYNC 只等还活着、还没到屏障的线程）上，条件为假的线程先跑完「选择里不归屏障支配的块」和「合并块起到下一条
+        //   barrier 为止」这两段（F 区），条件为真的线程才越过屏障跑「屏障之后、合并之前」（C 区）。提前之后两段并发：
+        //   一侧写共享内存、另一侧碰共享内存，结果就和原机不同 → 不改。（读读不冲突，照改。）
+        {
+            const uint32_t mi = bix[b[H].merge_to] - 1;
+            int cacc = 0, facc = 0;
+            for (uint32_t i = (uint32_t)H; i < nblk; i++) {
+                if (!bun_dom(dom, W, (uint32_t)H, i)) continue;
+                const int in_sel = !bun_dom(dom, W, mi, i);
+                if (in_sel && !bun_dom(dom, W, kb, i) && i <= kb) continue;   // A 区（屏障之前），上面已核过不碰
+                const int cside = in_sel && bun_dom(dom, W, kb, i);
+                if (!in_sel && i < mi) continue;
+                const uint32_t from = i == kb ? pb + 4 : b[i].at, end = b[i].term + (w[b[i].term] >> 16);
+                int stop = 0;
+                for (uint32_t p = from; p < end; p += w[p] >> 16) {
+                    if (!in_sel && (w[p] & 65535) == BUN_OpControlBarrier) { stop = 1; break; }
+                    const int a = bun_wg_acc(w, nw, bound, wg, other, is_ptr, fdirty, p);
+                    if (cside) { if (a > cacc) cacc = a; } else if (a > facc) facc = a;
+                }
+                if (stop) break;
+            }
+            if ((cacc == 2 && facc) || (facc == 2 && cacc)) {
+                *why = "屏障之后的分支与条件为假的线程在下一条 barrier 前都碰共享内存（且有写）：提前会与原机先后不同"; goto done;
             }
         }
     rewrite:

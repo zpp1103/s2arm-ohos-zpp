@@ -54,9 +54,11 @@ s2a_gate_keys_init "$android_dir/tools/gate_keys.tsv" || exit 1
 #   峰值 400 MB：12-12 门禁 Linux 机单进程逐个实测 36 步，最大 324 MB（present_tc / present_cpatch_mutation_test），留约两成余量；新子步更吃内存要同笔改这里
 export S2A_GATE_PAR_KEYS=replay
 S2A_GATE_PAR_N=$(s2a_gate_par_n "${GATE2_PAR:-1}" "${S2A_GATE_PAR_MAX:-8}" "${S2A_GATE_PAR_PEAK_MB:-400}")
-# 只跑 replay 键时（门禁拆的子步）：编译依赖采集包装进 PATH 最前、CC 指它（android/tools/ccdeps/cc），每次编译的 .d 写 build/ccdeps，
-#   门禁 step.sh 收进实读、补学进 replay 键（replay 的声明只有子步脚本与脚手架，见 android/tools/gate_keys.py DEPS_KEYS）。CC 是别的编译器路径就不换
-if [ "${GATE_ONLY:-}" = replay ]; then
+# 门禁拆的子步（只跑一个键）：编译依赖采集包装进 PATH 最前、CC 指它（android/tools/ccdeps/cc），每次编译的 .d 写 build/ccdeps，
+#   门禁 step.sh 收进实读：replay 键补学进键（replay 的声明只有子步脚本与脚手架，见 android/tools/gate_keys.py DEPS_KEYS）；
+#   其余键（12-28）由门禁按这些 .d 判「这支改到这个键真实编到的源 / 头就合入前跑」——测试里直接调 cc 编的头（nvk_shutdown_test 严格 POSIX 编
+#   graphics/nvn/host/dm_hl.h）原先不写 .d，门禁看不到这层 #include 依赖，改这类共用头的支合入前不跑对应键。CC 是别的编译器路径就不换
+if [ -n "${GATE_ONLY:-}" ] && [ "${GATE_ONLY#* }" = "$GATE_ONLY" ]; then
     export S2A_CCDEPS_DIR="$repo_dir/build/ccdeps"
     rm -rf "$S2A_CCDEPS_DIR"; mkdir -p "$S2A_CCDEPS_DIR"
     case ${CC:-cc} in cc|clang|gcc) export CC="$android_dir/tools/ccdeps/${CC:-cc}";; esac
@@ -102,6 +104,8 @@ s2a_gate_step bash "$android_dir/tests/cf_dictionary_test.sh"
 s2a_gate_step bash "$android_dir/tests/vk/sim_tree_test.sh"
 # 模拟机型档各片合起来恰好是「基线 + 全部档」×「主套件 + 全部独立夹具」（不要 Vulkan）
 s2a_gate_step bash "$android_dir/tests/vk/sim_shard_test.sh"
+# 模拟机型档建 profiles 层：查模块和建层用同一个解释器 /usr/bin/python3，不跟 PATH 走（不要 Vulkan）
+s2a_gate_step bash "$android_dir/tests/vk/sim_tiers_python_test.sh"
 # Linux 专项验证真实亲和、继承及音频路径；macOS 由 Linux 门禁执行。
 if [ "$(uname -s)" = Linux ]; then
     s2a_gate_step bash "$android_dir/tests/capacity/run_linux.sh" "$out/capacity"
@@ -120,6 +124,11 @@ s2a_gate_step bash "$android_dir/tests/nvn_vk_sparse_heap_test.sh"
 # 队列用 pthread 自旋锁（苹果系统没有）：只在 Linux 上跑，macOS 由 Linux 门禁执行。
 if [ "$(uname -s)" = Linux ]; then
     s2a_gate_step bash "$android_dir/tests/run_dq_queue.sh"
+fi
+# 全线程现场 Linux 版（runtime/src/tdump_linux.c）：PC 采样取名字 / pc / 回溯、取完各线程照常跑、屏蔽信号的线程 1 秒内标「没应答」；
+#   两个负对照（不抄 pc、等采样不设上限）必须红。/proc/self/task 与 tgkill：只在 Linux 上跑
+if [ "$(uname -s)" = Linux ]; then
+    s2a_gate_step bash "$android_dir/../runtime/tests/tdump_linux_test.sh"
 fi
 # 游戏档（nvk_game_profile，plat_nvn.c 用 <link.h> 的 dl_iterate_phdr 认模块）：macOS 没有 <link.h>，只在 Linux 上跑
 if [ "$(uname -s)" = Linux ]; then

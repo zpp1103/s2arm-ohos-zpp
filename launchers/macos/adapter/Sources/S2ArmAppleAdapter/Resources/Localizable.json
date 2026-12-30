@@ -6192,6 +6192,10 @@
   "en": "Delete the game and its build output"
  },
  {
+  "source": "删除文件",
+  "en": "Delete files"
+ },
+ {
   "source": "等这款游戏在跑的任务结束",
   "en": "Wait for this game's running tasks to finish"
  },
@@ -9996,6 +10000,14 @@
   "en": "This game's Apple TV resource manifest has no pack ID. Build the Apple TV version again, then export."
  },
  {
+  "source": "这款的 Apple TV 资源包本体（game.img）读不出目录：请重新出 Apple TV 包后再导出。",
+  "en": "This game's Apple TV resource image (game.img) has an unreadable file table. Build the Apple TV version again, then export."
+ },
+ {
+  "source": "这款的 Apple TV 资源包本体（game.img）比目录表短：请重新出 Apple TV 包后再导出。",
+  "en": "This game's Apple TV resource image (game.img) is shorter than its file table says. Build the Apple TV version again, then export."
+ },
+ {
   "source": "把游戏资源打进安装包（.ipa）",
   "en": "Putting the game resources into the installer (.ipa)"
  },
@@ -11536,6 +11548,10 @@
   "en": "The selected base game file is incomplete (the game's main program is missing): the build can't read the game's program. This doesn't mean the game is unsupported."
  },
  {
+  "source": "这类游戏自带图形驱动、不走系统图形接口，当前版本的出包流程认不出。",
+  "en": "This kind of game brings its own graphics driver instead of using the system graphics interface, and the current build process can't recognize it yet."
+ },
+ {
   "source": "从自己的主机重新导出这款的完整本体（通常有几 GB），确认文件大小正常后重新导入再出包。",
   "en": "Export the complete base game again from your own console (usually several GB), check that the file size looks right, then import it again and build."
  },
@@ -11778,5 +11794,113 @@
  {
   "source": "手机上装着同一个包名、别的签名的 {0}，装不上。先打开它在 App 里备份存档，再从手机设置里卸载那个版本，然后点「重新发送」。",
   "en": "The phone already has {0} with the same package name but a different signature, so it can't be installed. Open it and back up your saves in the app, uninstall that version from the phone's Settings, then click Send again."
+ },
+ {
+  "source": "找回游戏原件",
+  "en": "Locate original files"
+ },
+ {
+  "source": "设备断开了连接，等了 2 分钟没有重新连上。",
+  "en": "The device disconnected and didn't reconnect within 2 minutes."
+ },
+ {
+  "source": "把同一台设备重新连上这台电脑并解锁，再点「重试」：会从断开的那一步接着做。",
+  "en": "Reconnect the same device to this computer and unlock it, then click Retry: it continues from the step that was interrupted."
+ },
+ {
+  "source": "{0} 断开了连接：重新插上数据线，或连同一个 Wi-Fi，再试一次。",
+  "en": "{0} disconnected. Plug the cable back in or join the same Wi-Fi, then try again."
+ },
+ {
+  "source": "这份备份没有存档索引或用户资料，换到别台游戏认不出，只能恢复到原来那台。",
+  "en": "This backup has no save index or player data. Another device could not read it, so it can only go back to the device it came from."
+ },
+ {
+  "source": "没能把存档恢复到 {0}，原来的存档已经放回去了，再试一次。",
+  "en": "Could not restore the save to {0}. The original save is back in place. Try again."
+ },
+ {
+  "source": "没能把存档恢复到 {0}，设备上的存档可能不完整。重新连上并保持解锁，再试一次。",
+  "en": "Could not restore the save to {0}. The save on the device may be incomplete. Reconnect it, keep it unlocked and try again."
+ },
+ {
+  "source": "删除存档备份",
+  "en": "Delete save backups"
+ },
+ {
+  "source": "没能先备份 {0} 上现在的存档，没有恢复：确认它连着、已解锁，再试一次。",
+  "en": "Nothing was restored because the current save on {0} couldn't be backed up first. Make sure it's connected and unlocked, then try again."
+ },
+ {
+  "source": "{1} 的存档没有备份成功，{0} 上的东西都还没删。",
+  "en": "{1}’s save wasn’t backed up. Nothing on the {0} was deleted."
+ },
+ {
+  "source": "备份存档到这台电脑",
+  "en": "Backing up saves to this computer"
+ },
+ {
+  "source": "没能从 {0} 上删掉 S2Arm：确认它连着、已解锁，再试一次。",
+  "en": "Couldn’t delete S2Arm from the {0}. Make sure it’s connected and unlocked, then try again."
+ },
+ {
+  "source": "删除手机上的 S2Arm",
+  "en": "Deleting S2Arm from the device"
+ },
+ {
+  "source": "删除 Apple TV 上的 S2Arm",
+  "en": "Deleting S2Arm from the Apple TV"
+ },
+ {
+  "source": "从清单移除",
+  "en": "Removing it from the list"
+ },
+ {
+  "source": "先在 {0} 上退出 S2Arm，再删。",
+  "en": "Quit S2Arm on the {0}, then delete it."
+ },
+ {
+  "source": "要移除的这台 {0} 没连着：连上它再试。",
+  "en": "This {0} isn’t connected. Connect it and try again."
+ },
+ {
+  "source": "要移除的这台 Apple TV 没连着：连上它再试。",
+  "en": "This Apple TV isn’t reachable. Connect to it and try again."
+ },
+ {
+  "source": "读不出这台 {0} 上有哪些游戏，什么都没删：确认它连着、已解锁，再试一次。",
+  "en": "Couldn’t read the games on this {0}, so nothing was deleted. Make sure it’s connected and unlocked, then try again."
+ },
+ {
+  "source": "找 Apple TV",
+  "en": "Looking for the Apple TV"
+ },
+ {
+  "source": "读不出这台 Apple TV 上装了哪些 App：确认它开着、和这台电脑连着同一个网络，再试一次。",
+  "en": "Couldn’t read the apps on this Apple TV. Make sure it’s on and on the same network as this computer, then try again."
+ },
+ {
+  "source": "没能从 Apple TV 上删掉 S2Arm：确认它开着、和这台电脑连着同一个网络，再试一次。",
+  "en": "Couldn’t delete S2Arm from the Apple TV. Make sure it’s on and on the same network as this computer, then try again."
+ },
+ {
+  "source": "读不出这台 Apple TV 上有哪些游戏，什么都没删：确认它开着、和这台电脑连着同一个网络，再试一次。",
+  "en": "Couldn’t read the games on this Apple TV, so nothing was deleted. Make sure it’s on and on the same network as this computer, then try again."
+ },
+ {
+  "source": "这份备份只能恢复到原来那台：换一份备份，或者选原来那台设备再恢复。",
+  "en": "This backup can only go back to the device it came from. Choose another backup, or choose that device and restore again."
+ },
+ {
+  "source": "先别在设备上打开这款游戏：重新连上、保持解锁，再恢复一次。",
+  "en": "Don’t open this game on the device yet. Reconnect it, keep it unlocked and restore again."
+ },
+ {
+  "source": "设备上的存档没有变：重新连上、保持解锁，再恢复一次。",
+  "en": "The save on the device is unchanged. Reconnect it, keep it unlocked and restore again."
+ },
+ {
+  "source": "磁盘空间可能不够：更新这款预计需要约 {0} GB 空余，当前 {1} GB。这是预估，照常继续；真写满时会停下并说明缺多少，释放空间后重试即可。",
+  "en": "There may not be enough disk space: updating this game needs about {0} GB free, and {1} GB is free now. This is an estimate, so the update goes ahead; if the disk actually fills up it will stop and say how much is missing, and you can retry after freeing space."
  }
 ]

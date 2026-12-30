@@ -56,7 +56,9 @@ for p in archives:
 args=base+['-fuse-ld=lld','-shared','-o',str(out/'libS2AEngine.so'),str(aot_object)]+objects+[
     '-Wl,--whole-archive']+archives+['-Wl,--no-whole-archive','-Wl,--start-group']+runtime+[
     '-Wl,--end-group','-Wl,--version-script='+str(exports),'-pthread','-lhilog_ndk.z','-lqos','-lvulkan','-lnative_window','-lnative_buffer','-lohaudio','-lnative_media_vdec','-lnative_media_codecbase','-lnative_media_core',
-    '-Wl,--wrap=vkDestroyImageView','-Wl,--wrap=vkDestroySampler','-Wl,--wrap=vkDestroyBuffer','-Wl,--wrap=vkDestroyDescriptorSetLayout','-Wl,-z,relro','-Wl,-z,now','-Wl,--eh-frame-hdr','-Wl,--gc-sections','-Wl,-T,'+str(sections),'-Wl,--no-undefined','-Wl,--error-limit=0']
+    '-Wl,--wrap=vkDestroyImageView','-Wl,--wrap=vkDestroySampler','-Wl,--wrap=vkDestroyBuffer','-Wl,--wrap=vkDestroyDescriptorSetLayout',
+    '-Wl,--wrap=SystemNative_LowLevelMonitor_Wait','-Wl,--wrap=SystemNative_LowLevelMonitor_TimedWait',
+    '-Wl,-z,relro','-Wl,-z,now','-Wl,--eh-frame-hdr','-Wl,--gc-sections','-Wl,-T,'+str(sections),'-Wl,--no-undefined','-Wl,--error-limit=0']
 run('link-engine',args)
 run('strip-engine',[str(ndk/('llvm/bin/llvm-strip'+exe)),'-o',str(out/'libS2AEngine.stripped.so'),str(out/'libS2AEngine.so')])
 manifest={'artifacts':[{'path':str(p),'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in [out/'libS2AEngine.so',out/'libS2AEngine.stripped.so']]}

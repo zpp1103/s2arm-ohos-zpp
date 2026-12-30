@@ -1038,7 +1038,7 @@ static DQ_U uint32_t dq_pd_kind(int op) {
     default: return 0;
     }
 }
-#define DQ_PD(op) do { if ((op) != OP_vkCmdPipelineBarrier) dq_barrier_break(cb); const uint32_t pk_ = dq_pd_kind(op); if (pk_) pd_note_cb(cb, pk_); pd_count_cb(cb); } while (0)
+#define DQ_PD(op) do { if ((op) != OP_vkCmdPipelineBarrier) dq_barrier_break(cb); const uint32_t pk_ = dq_pd_kind(op); if (pk_) pd_note_cb(cb, pk_); pd_count_cb(cb, (op) < OP_FILL ? (op) : 0); } while (0)
 #define DQ_BEGIN(op, T, extra) DQ_COUNT(op); DQ_PD(op); uint8_t *base_ = DQ_ON() ? dq_rec_begin(op, cb, sizeof(T) + (extra)) : NULL; if (!base_) goto direct; T *a = (T *)base_; uint8_t *at_ = base_ + sizeof(T)
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, uint32_t nm, const VkMemoryBarrier *m,
                                                          uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {

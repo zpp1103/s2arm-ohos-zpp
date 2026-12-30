@@ -331,7 +331,7 @@
 "app.library.cantOpen.storage" = "This phone couldn’t create a folder for this game, most likely because storage is full. Free up space in Settings > General > iPhone Storage, then swipe the app away and open it again.";
 "app.library.missing.title" = "Game resources are missing";
 "app.library.packBroken" = "Only part of this game’s resources were copied — the copy was probably interrupted. In S2Arm on your computer, click “Export…” for this game, tick this phone and start to add what’s missing. When it’s done, tap “Check again”.";
-"app.library.packMissing" = "This game’s resources aren’t on the phone yet. In S2Arm on your computer, click “Export…” for this game, tick this phone and start, and the resources are copied over automatically. You can also export without ticking a device and put both of its files from the “S2Arm Game Packs” folder, the .s2arm and the .img, in this app’s “Import Here” folder in the Files app. Then tap “Check again”.";
+"app.library.packMissing" = "This game’s resources aren’t on the phone yet. In S2Arm on your computer, click “Export…” for this game, tick this phone and start, and the resources are copied over automatically. You can also export without ticking a device and put both of its files from the “S2Arm Game Packs” folder, the .s2arm and the .img, in the “Import Here” folder in %@. Then tap “Check again”.";
 "app.library.reopen.message" = "You can play only one game each time the app is opened. Swipe the app away in the app switcher, open it again, then choose this game.";
 "app.library.reopen.title" = "Close and reopen the app";
 "app.library.stillMissing" = "Checked just now — the complete resources still aren’t there.\n\n";
@@ -466,7 +466,7 @@
 "iml.lost.body" = "Large games may run out of memory and quit or slow down. Fix it the way you installed S2Arm:\n· S2Arm on your computer (free or paid Apple ID): click “Renew S2Arm” on the S2Arm card first in the library to reinstall. If you still see this message afterwards, add the permission with GetMoreRam below, then click “Renew S2Arm” again.\n· Your own developer certificate (.p12 + provisioning profile): on the Apple Developer website, turn on “Increased Memory Limit” for S2Arm’s App ID (the identity Apple registers for each app), regenerate the provisioning profile, then re-sign and install with the new profile.\n· AltStore: reinstall (not refresh) with AltStore Classic 2.2 or later.\n· SideStore 0.7.0: its signing drops this permission; add it with GetMoreRam below, then reinstall in SideStore.\n· Sideloadly: not supported for now; it doesn’t say it keeps this permission with a free Apple ID, and custom entitlements need a paid Apple Developer account.\n· Third-party signing tools / purchased certificates (ESign and similar): they can’t give this permission (the provisioning profile belongs to the seller and can’t enable it for S2Arm). Install with S2Arm on your computer or AltStore instead, using your own Apple ID.\n· GetMoreRam: sideload it with the same Apple ID you used for S2Arm (it takes one of a free account’s app slots; delete it afterwards), sign in, open App IDs, tap Refresh, choose S2Arm, tap “Add Increased Memory Limit”, then reinstall S2Arm the way you did before.";
 "iml.lost.body.app" = "Large games may run out of memory, crash or slow down. You can keep playing this time. Third-party signing tools and purchased certificates can't give this permission. To fix it for good: Ask whoever issued your certificate to turn it on for this game's App ID (a wildcard * profile can't have it, so the game needs its own App ID), or switch to Apple ID signing in S2Arm on your computer, then click \"Push to iPhone\" for this game again.";
 "iml.lost.body.thirdParty" = "You re-signed S2Arm with a third-party signing tool or a purchased certificate (ESign and similar, using a wildcard or someone else’s provisioning profile). That kind of signing can’t give the “Increased Memory Limit” permission: the profile belongs to the seller and can’t enable it just for S2Arm, so large games may run out of memory and quit or slow down. Switch to any of these install methods:\n· S2Arm on your computer (free or paid Apple ID): install S2Arm on your computer, sign in with your own Apple ID and click “Renew S2Arm” on the first “S2Arm” tile in the library to install it on your phone — the permission is added automatically.\n· AltStore Classic 2.2 or later: install with your own Apple ID.\n· Your own paid developer account: turn on “Increased Memory Limit” for S2Arm’s App ID on the Apple Developer website, generate a profile and sign with it.\nBefore switching, export a backup of your saves from the save page.";
-"iml.lost.short" = "Large games may run out of memory and close. Tap “Learn more” to see how to sign S2Arm again with this permission.";
+"iml.lost.short" = "This install doesn’t have the increased memory limit, so large games may close when they run out of memory. Reinstalling with S2Arm on your computer usually adds it. Tap “Learn more” for other options.";
 "iml.lost.short.thirdParty" = "You re-signed S2Arm with a third-party signing tool or a purchased certificate (wildcard / someone else’s profile). That signing can’t give “Increased Memory Limit”, so large games may run out of memory and close. Tap “Learn more” to see which install method to use.";
 "iml.lost.title" = "This install lost the “Increased Memory Limit” permission";
 "iml.lost.title.app" = "This game app was signed without the “Increased Memory Limit” permission";
@@ -498,10 +498,10 @@
 "notice.batch" = "Batch %d of %d";
 "notice.cable" = "Cable";
 "notice.imgFile" = "GameName.img";
-"notice.step.img" = "Or export this game on your computer, put both of its files from the “S2Arm Game Packs” folder, the .s2arm and the .img, in the “Import Here” folder of “%@” in the Files app, and open “%@” again. It’s picked up automatically.";
-"notice.step.imgApp" = "Or export this game on your computer and put the .s2arm from this game’s folder on the computer (and the .img, if there is one) in the “Import Here” folder of “%@” in the Files app, then tap “I’ve copied it — check again” below.";
+"notice.step.img" = "Or export this game on your computer, put both of its files from the “S2Arm Game Packs” folder, the .s2arm and the .img, in the “Import Here” folder in %1$@, and open “%2$@” again. It’s picked up automatically.";
+"notice.step.imgApp" = "Or export this game on your computer and put the .s2arm from this game’s folder on the computer (and the .img, if there is one) in the “Import Here” folder in %@, then tap “I’ve copied it — check again” below.";
 "notice.step.auto" = "In S2Arm on your computer, click “Export…” for this game, tick this phone and start; the resources are copied over automatically — the easiest way.";
-"save.blocked" = "%@\n\nCopy your data somewhere safe before deciding: open the Files app → “On My iPhone” (“On My iPad” on iPad) → “%@”, and copy the whole “S2A” folder somewhere else. Unfinished operations are recorded in S2A/save-transfer/save-transactions. You can also select this device in Finder on a Mac → “Files”, and drag out the “S2A” folder under this app.\n\nAfter copying, you can repackage and install to try again, or tap “Start game anyway…”.";
+"save.blocked" = "%1$@\n\nCopy your data somewhere safe before deciding: open %2$@, and copy the whole “S2A” folder somewhere else. Unfinished operations are recorded in S2A/save-transfer/save-transactions. You can also select this device in Finder on a Mac → “Files”, and drag out the “S2A” folder under “%3$@”.\n\nAfter copying, you can repackage and install to try again, or tap “Start game anyway…”.";
 "save.busy" = "The previous save operation is still running. Try again when it finishes.";
 "save.checking" = "Checking saves…";
 "save.deviceSave" = "Device save";
@@ -518,7 +518,7 @@
 "save.inspected" = "Backup checked. Waiting for your confirmation.";
 "save.intro" = "The game hasn’t started yet. You can export your save to Files, import a .s2asave backup from a Mac or another device, or import a save folder or zip from another emulator or tool (JKSV, Checkpoint, Ryujinx, yuzu and so on). Your current save is kept before restoring.";
 "save.journalUnreadable" = "Can’t read the save operation records folder (%@), so there’s no way to tell whether the last import / restore finished.\n%@";
-"save.location" = "Save location: open the Files app → On My iPhone (On My iPad on iPad) → %@ → %@\n\nPut a save folder in its original format there (exported from a console, JKSV / Checkpoint and similar tools, or copied from the same game's SaveData on your computer) and the game uses it the next time you start. When you quit, it's updated with your latest progress; copy the whole folder to the same place on your computer or another device to keep playing.\n\nA .s2asave backup exported here doesn't go in this folder: tap \"Choose a backup to check…\" to restore it.\n\nCopying from a computer: on a Mac, select this device in the Finder sidebar → Files, drag the folder onto \"%@\", then use the Files app to move it into the location above.";
+"save.location" = "Save location: open %1$@ → %2$@\n\nPut a save folder in its original format there (exported from a console, JKSV / Checkpoint and similar tools, or copied from the same game's SaveData on your computer) and the game uses it the next time you start. When you quit, it's updated with your latest progress; copy the whole folder to the same place on your computer or another device to keep playing.\n\nA .s2asave backup exported here doesn't go in this folder: tap \"Choose a backup to check…\" to restore it.\n\nCopying from a computer: on a Mac, select this device in the Finder sidebar → Files, drag the folder onto \"%3$@\", then use the Files app to move it into the location above.";
 "save.location.problem" = "The save you put there last time wasn't loaded: %@. Your current save is unchanged.";
 "save.players" = "Player: %@. The save location below holds this player’s saves only. Exports, imports and iCloud sync cover every player’s saves for this game together.";
 "save.player.first" = "Player 1";
@@ -823,7 +823,10 @@
 "d2r.simulator" = "The simulator supports touch-view wiring checks only.";
 "d2r.title" = "Diablo II";
 "d2r.manage" = "Diablo II Save Management";
-"d2r.location" = "Files → On My iPad → S2Arm";
+"files.where" = "the Files app → “On My iPhone” (“On My iPad” on iPad) → “%@”";
+"files.where.lc" = "LiveContainer → touch and hold “%@” → “Open Data Folder” → “Documents”";
+"files.where.lcShared" = "LiveContainer → settings of “%1$@” → “Convert to Private App”, then touch and hold “%1$@” → “Open Data Folder” → “Documents”";
+"files.where.lcOther" = "the data folder LiveContainer set for “%@” → “Documents”";
 "d2r.import" = "Import Character Folder…";
 "d2r.export" = "Export Save Folder…";
 "d2r.play" = "Play";
@@ -911,6 +914,7 @@
 "onphonePack.memory" = "Memory: %@ in use, %@ available";
 "onphonePack.memoryWarned" = "The system says memory is low. Packing keeps going; if S2Arm closes, open it again to continue from the last finished step.";
 "onphonePack.hint" = "Packing takes a while. You can pause any time, or cancel if it’s taking too long. You can close this page; packing keeps going. The shader step needs S2Arm open.";
+"onphonePack.note.stayForeground" = "Packing can’t continue in the background on this device (the system didn’t grant background time). Keep S2Arm open while packing — don’t switch apps or lock the screen.";
 "onphonePack.btn.pause" = "Pause";
 "onphonePack.btn.continue" = "Continue";
 "onphonePack.btn.cancel" = "Cancel";
@@ -932,6 +936,7 @@
 "onphonePack.src.next" = "Next, choose your game file. If the base game, update and DLC are separate files, select them all at once.";
 "onphonePack.src.many" = "%@ and more (%d files)";
 "onphonePack.note.unused" = "These files belong to a different game and weren’t used:\n%@";
+"onphonePack.note.space" = "Storage may be tight: this game needs about %.1f GB and %.1f GB is available. Freeing up %.1f GB is recommended. Packing will continue; if storage actually runs out, you’ll be told how much more is needed.";
 "onphonePack.note.older" = "Your library already has a newer version (%@). This will replace it with %@. To keep the newer one, tap Cancel and select the update file as well.";
 "onphonePack.note.noShadersHere" = "This game’s shaders can’t be prepared on iPhone, so it will stutter more. For smoother play, pack it on a computer.";
 "onphonePack.note.saveBackup" = "Your save was backed up first: Files → S2Arm → %@";

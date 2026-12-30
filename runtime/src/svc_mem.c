@@ -2788,7 +2788,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
 #if (defined(__ANDROID__) || defined(__OHOS__))
             // 宿主读得到 /proc/stat（仅鸿蒙；安卓 SELinux 必拒，#3148）时按该核累计空闲（USER_HZ）换成 guest 系统计数器：
             //   该支路只在 __OHOS__ 编入，安卓（含只链 svc_mem.c 不链 os.c 的宿主单测）一律走下面的上游估算口径，不再跨编译单元引用 s2a_guest_tick_hz。
-            //   累计空闲 = 系统计数 − 本进程用掉的处理器时间按客体核数均摊，只增不减（部分客体程序拿它当随机种子、拿到错误就自行中止，所以不回 0xF001）
+            //   累计空闲 = 系统计数 − 本进程用掉的处理器时间按客体核数均摊，只增不减（0100E67012924000 拿它当随机种子、拿到错误就自行中止，所以不回 0xF001）
 #if defined(__OHOS__)
             uint64_t idle = 0;
             if (s2a_host_cpu_idle_ticks(core, &idle)) {

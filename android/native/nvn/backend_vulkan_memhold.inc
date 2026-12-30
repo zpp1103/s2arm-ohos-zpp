@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 S2Arm contributors
 // ---------------------------------------------------------------- 显存占位（诊断，缺省关）
 // 开关 nvk_mem_hold_mb（> 0 才开）：会话开启 nvk_mem_hold_delay_s 秒（缺省 60）后，每 nvk_mem_hold_step_s 秒（缺省 2）占一块
 //   nvk_mem_hold_step_mb MiB（缺省 64）的主机可见显存，逐 4 KiB 页写 1 字节落物理页，占到合计 nvk_mem_hold_mb 为止，会话关闭才放。

@@ -17,7 +17,7 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
     //   并清零这条流的累计量；同一条流连续小块顺序读累计满 StreamMinBytes 之后的部分才按速度记账。
     // 睡在锁外：Read 里只记该睡多久（Pending），宿主服务分发层（S2A.Services HleTarget）放开会话锁之后才睡（SleepPending，单次封顶 50 ms），
     //   不让一个线程的限流挡住同一会话里别的线程的读。
-    // 通用层零专用配置：不再按游戏程序号特判（真机 A/B 实测限流累计仅睡 7 次共 8 ms，已推翻“拖慢数十秒”假设）。
+    // 通用层零专用配置：不再按游戏程序号特判（2026-12-26 暗黑 3 真机 A/B 实测限流累计仅睡 7 次共 8 ms，已推翻“拖慢数十秒”假设）。
     static class S2AFsStreamPace
     {
         internal const long BytesPerSecond = 100_000_000;

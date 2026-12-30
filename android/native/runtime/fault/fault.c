@@ -321,7 +321,7 @@ int s2a_android_fault_restore(void *pointer) {
     state->phase = IDLE;
     return 1;
 }
-// 诊断 S2A_TRACK_FAULTDIAG=1（缺省关；高频重复缺页排查）：同 pc 重复缺页第 1/2/10/100/1000/5000 次各记 pc/lr/addr/w/guest/ret。
+// 诊断 S2A_TRACK_FAULTDIAG=1（缺省关；12-18 鸿蒙巫师3 有声无画）：同 pc 重复缺页第 1/2/10/100/1000/5000 次各记 pc/lr/addr/w/guest/ret。
 // 信号上下文：只用 write(2) 与静态数组。pc 按 (pc>>4) 哈希进 64 槽，冲突只影响打印次数。
 static _Atomic uint32_t g_fdx_n[64];
 static void fd_hex(const char *tag, uint64_t v) { char b[64]; int n = 0; for (const char *t = tag; *t && n < 32; ) b[n++] = *t++; for (int i = 60; i >= 0; i -= 4) b[n++] = "0123456789abcdef"[(v >> i) & 15]; b[n++] = ' '; write(2, b, (size_t)n); }

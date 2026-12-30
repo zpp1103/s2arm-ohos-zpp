@@ -16,7 +16,9 @@ S2A_WEAK_U = $(shell S2A_GATE_STEP=0 python3 tools/weak_link_decl.py flags $(1))
 ifndef S2A_UNAME   # 顶层 Makefile 已定义（只算一次）；t_present_settings / t_present_residency / t_fps_limit / tools/gate.sh 单独 make -f 本文件取 NVN_TEST_WEAK 时没有它，不补就整段 Darwin 分支落空、弱链接放行参数为空，三项上屏单测链接报未定义符号（11-15）
 S2A_UNAME := $(shell uname -s)
 endif
-NATIVE_SRCS := runtime/src/envfile.c $(filter-out runtime/src/envfile.c,$(sort $(wildcard runtime/src/*.c runtime/src/*.S)))
+# Apple 宿主源（Mac / iOS 壳与 Mac 宿主单测）：runtime/src 里 *_linux.c 是 Linux 平台（安卓等）共用的专用件（如 tdump_linux.c，
+#   /proc/self/task + tgkill），由 android/core-link/Runtime.cmake 点名收；通配不收它们，否则 Mac 上编不过（SYS_tgkill 未声明）。
+NATIVE_SRCS := runtime/src/envfile.c $(filter-out runtime/src/envfile.c runtime/src/%_linux.c,$(sort $(wildcard runtime/src/*.c runtime/src/*.S)))
 APPLE_PLAT_SRCS := platform/apple/plat_apple.c
 HOST_SRCS   := $(NATIVE_SRCS) $(APPLE_PLAT_SRCS) $(HOST_SRCS)
 NATIVE_INC  := -Iruntime/include
@@ -48,6 +50,7 @@ $(VAGUARD): macos/vaguard.c
 $(BUILD)/s2arm-host: platform/plat.h platform/plat_asm.h $(VAGUARD)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(NATIVE_INC) -o $@.tmp.$$$$ $(HOST_SRCS) $(HOST_LIBS) -Wl,-weak_library,$(VAGUARD) $(S2A_HOST_WEAK) && mv -f $@.tmp.$$$$ $@ && { [ ! -d $@.tmp.$$$$.dSYM ] || { rm -rf $@.dSYM && mv $@.tmp.$$$$.dSYM $@.dSYM; }; } || { rm -rf $@.tmp.$$$$ $@.tmp.$$$$.dSYM; exit 1; }   # 弱引用：链了就取，没链为空指针
+	@bash tools/hl_strong_check.sh $@ || { rm -f $@; exit 1; }   # 宿主阻塞原语慢路径要落在 thread.c 强定义上（D-E2KY）；红了删产物，下次不会当成已构建跳过
 
 # 单测：runtime/tests/t_<名>.c 编成一个可执行文件，只链被测的 runtime/src/<名>.c，跑一遍。
 # 逐个展开成显式规则（make 3.81 不对 .PHONY 目标找模式规则：写成模式规则时 `make test` 什么都不跑却报通过）
@@ -237,6 +240,7 @@ ios: ios-ns2pro
 	@$(call ios_objs_cached,$(BUILD)/ios/obj_app,-fobjc-arc $(NATIVE_INC) -Iruntime/src -Iruntime/ns2pro/include,$(IOS_SRCS))
 	$(IOS_LD_REPRO) $(IOS_CC) -fobjc-arc $(IOS_LD_DET) -Wl,-oso_prefix,$(IOS_BUILD_ABS)/ -o $(IOS_APP)/S2Arm $(call ios_objlist,$(BUILD)/ios/obj_app,$(IOS_SRCS)) $(IOS_LIBS) \
 	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(call S2A_WEAK_U,ios) $(IOS_ONPHONE_LD) -Wl,-S
+	@bash tools/hl_strong_check.sh $(IOS_APP)/S2Arm || { rm -f $(IOS_APP)/S2Arm; exit 1; }   # 同 s2arm-host：慢路径要落在 thread.c 强定义上（D-E2KY）
 	@rm -rf $(BUILD)/ios/S2Arm.dSYM $(IOS_APP)/S2Arm.dSYM   # 主程序链接带 -Wl,-S（不留调试映射），没有调试符号包可出；函数符号表照留，atos / 宿主 dladdr 照常符号化
 	@[ "$(S2A_SHELLUI)" != 1 ] || cp -R $(SHELLUI_PRODUCTS)/S2ArmShellUI_ShellUI.bundle $(IOS_APP)/   # 游戏库界面资源包（本地化 + 字体）
 	@[ "$(S2A_SHELLUI)" != 1 ] || python3 pack/feature_bundle.py docs/site $(IOS_APP)/Feature   # 新功能介绍（iPhone 两页，和电脑共用 docs/site/feature.json 与图）

@@ -30,6 +30,10 @@ static inline struct timespec s2a_mono_after_ns(uint64_t ns) {
     return t;
 }
 
+#if defined(__OHOS__) && !defined(S2A_HLOCK_STRONG)
+#include "s2a_hlock.h"
+#endif
+
 // 等到被唤醒或单调钟到 deadline；返回值同 pthread_cond_timedwait（0 / ETIMEDOUT / 其他错误码）
 static inline int s2a_cond_wait_mono(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
 #if defined(__APPLE__)
@@ -39,6 +43,11 @@ static inline int s2a_cond_wait_mono(pthread_cond_t *cv, pthread_mutex_t *mu, co
     if (left <= 0) return ETIMEDOUT;
     const struct timespec rel = {(time_t)(left / 1000000000LL), (long)(left % 1000000000LL)};
     return pthread_cond_timedwait_relative_np(cv, mu, &rel);
+#elif defined(__OHOS__) && !defined(S2A_HLOCK_STRONG)
+    int r = s2a_core_hl_begin();
+    int rc = pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, deadline);
+    s2a_core_hl_end(r);
+    return rc;
 #else
     return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, deadline);
 #endif

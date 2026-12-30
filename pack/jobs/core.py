@@ -748,7 +748,7 @@ PROBES = ("catalog", "installCheck", "targetDevice", "locations", "patchMatch")
 IDLE_POLLS = {"phoneKeptPull": lambda r: not any(r.get(k) for k in ("new", "kept", "pushed", "shellUpdate", "stale"))}
 JOURNAL_PROGRESS_S = 5.0   # 进度事件最多隔这么久重写一次任务记录（剃刀 H5：原先每条事件都原子重写 + fsync）；阶段、诊断、终态每次都写并 fsync
 LOCK_WAIT_S = 30   # 短作业排队等游戏库锁的上限（秒）：出包这类长任务占着时，过了上限就如实报「在等谁」，不无限挂着
-OPERATION_NAMES = {"build": "出包", "ipa": "打 iPhone 包", "import": "导入游戏", "install": "推到 iPhone", "updateGame": "更新这款", "installUpdate": "更新 iPhone 上的 S2Arm", "installUpdatePrepare": "准备更新 iPhone 上的 S2Arm",
+OPERATION_NAMES = {"build": "出包", "ipa": "打 iPhone 包", "import": "导入游戏", "relink": "找回游戏原件", "install": "推到 iPhone", "updateGame": "更新这款", "installUpdate": "更新 iPhone 上的 S2Arm", "installUpdatePrepare": "准备更新 iPhone 上的 S2Arm",
                    "installRemove": "从 iPhone 删除", "installRestore": "恢复 iPhone 上的上一版", "catalog": "刷新游戏库", "customize": "改游戏名或封面",
                    "remove": "移出游戏库", "delete": "删除游戏", "clean": "清理空间", "spaceFree": "释放空间", "launch": "开始游戏",
                    "moveGame": "移动游戏", "relinkGame": "重新关联原件", "forgetGame": "忘掉游戏", "setup": "设置游戏库", "keys": "导入密钥",
@@ -801,6 +801,7 @@ class Context:
         self.stage_key, self.keychain_prompt = None, False   # 本阶段的机读标记（begin 设）：前端认这两个，不按中文阶段名 / 步骤号猜
         self.number = self.count = self.seq = 0
         self.cancelled = False
+        self.stop_held, self.stop_asked = False, False   # 正往手机上装的那一段：收到停止先记着（install.install_guard）
         self.children = set()
         self.guard = threading.RLock()
         self.last_progress = 0
@@ -1438,6 +1439,9 @@ class Context:
             raise Failure("无法停止本任务进程组：" + self.redact(result.stderr))  # 非玩家句
 
     def stop(self):
+        if getattr(self, "stop_held", False):   # 装到一半不能停：装完、记录写好再说
+            self.stop_asked = True
+            return
         self.cancelled = True
         try:
             _hdd_module(self).request_cancel(_hdd_cancel(self))
@@ -1885,6 +1889,32 @@ def describe(private, task):
                 attemptNo=record.get("attemptNo") or 1, pid=pid, running=running,
                 terminal=terminal, interrupted=(not terminal and not running), events=len(events),
                 lastEvent=events[-1] if events else None, canResume=not terminal)
+
+
+def mark_interrupted(private, now=None):
+    """启动器起来时把上次被杀 / 断电、没写终态的任务记录标成 interrupted（12-28 D-Z7AW：记录一直停在 running，
+    诊断包按「在跑」收进去、读的人当成卡死的任务）。只改 state=running、没有 ended、进程确已不在（进程号不在，或在但已是别的进程）的；
+    不写 ended、也不进 TERMINAL_STATES：resume 照样认它是没跑完的、能接着跑。→ 改了几份"""
+    now = time.time() if now is None else now
+    import layout
+    n = 0
+    for d in (d for d in _job_dirs(private) if d.is_dir()):
+        for path in layout.entries(d, "*.json"):
+            if path.name.endswith(".request.json") or path.is_symlink():
+                continue
+            record, reason = _scan_job_record(path)
+            if reason or not isinstance(record, dict) or record.get("state") != "running" or record.get("ended"):
+                continue
+            pid = record.get("pid")
+            if pid_alive(pid) and process_identity(pid, record.get("pidStart"), record.get("pidBirth", "")) != "other":
+                continue
+            fresh = read(path, {})
+            if not isinstance(fresh, dict) or fresh.get("pid") != pid or fresh.get("state") != "running":   # 读到写之间换成了新一次运行：不动
+                continue
+            fresh.update(state="interrupted", interruptedAt=now)
+            atomic(path, fresh)
+            n += 1
+    return n
 
 
 def _scan_job_record(path):

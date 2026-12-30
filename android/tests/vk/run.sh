@@ -48,16 +48,16 @@ fi
 vk_fixtures=()   # 本次默认档要跑的独立夹具（文件路径）
 # 独立夹具分片：按实测耗时装箱（最长先放、每个放进当前最轻的一份；同耗时按名字，结果只由名单和用时表定）。
 #   原先按序号 % n 分：12-17 CI 一份分到的重夹具占全部用时的一半，十五档串行撞 40 分钟被掐，别的份只跑 7–12 分钟。
-#   用时表 fixture_times.tsv 由 fixture_times.py 从 CI 日志的「夹具用时表｜」行生成；表里没有的（新夹具）按表内该列中位数算。
+#   用时表 fixture_times.tsv 由 fixture_times.py 从 CI 日志的「夹具用时表｜」行生成；表里没有的（新夹具）按表内该列最大值算
+#   （12-28：原按中位数，新夹具多为重夹具，按中位数算会悄悄压垮一片；sim_shard_test ⑦ 另对表里缺的判红）。
 #   两列（12-22）：设 S2A_SIM_TIER（CI 模拟档，重夹具跳过反证段）用第 2 列模拟档平均，不设（门禁 / 单跑 / 基线）用第 3 列基线；
 #   原先一列各档平均，门禁按它装箱，libpack-ssbo-window 基线 248 秒记成 34 秒，fixtures7 一片实跑 400–1000 秒被掐
 vk_fixture_shard() {   # vk_fixture_shard <k> <n>：读标准输入的夹具名（每行一个），打出第 k 份的名字
     local tbl="$repo/android/tests/vk/fixture_times.tsv" col=3
     [ -z "${S2A_SIM_TIER:-}" ] || col=2
     awk -F '\t' -v tbl="$tbl" -v c="$col" 'BEGIN { while ((getline l < tbl) > 0) { if (l ~ /^#/ || l == "") continue; split(l, a, "\t"); t[a[1]] = a[c] + 0; v[++nv] = a[c] + 0 }
-            for (i = 2; i <= nv; i++) { x = v[i]; for (j = i - 1; j >= 1 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x }
-            med = nv ? v[int((nv + 1) / 2)] : 1 }
-         { print (($1 in t) ? t[$1] : med) "\t" $1 }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 |
+            mx = 1; for (i = 1; i <= nv; i++) if (v[i] > mx) mx = v[i] }
+         { print (($1 in t) ? t[$1] : mx) "\t" $1 }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 |
     awk -F '\t' -v k="$1" -v n="$2" '{ b = 0; for (i = 1; i < n; i++) if (load[i] < load[b]) b = i; load[b] += $1; if (b == k) print $2 }'
 }
 if [ "$vk_part" != main ]; then
@@ -68,6 +68,12 @@ if [ "$vk_part" != main ]; then
     fi
 fi
 part_main() { case "$vk_part" in fixtures:*) return 1 ;; esac; }   # 本次默认档含主套件
+# 默认档收尾的分母行（12-28）：S2A_VK_PART=main 名字像全量、其实不跑独立夹具，曾被当成「vk 全绿」报出去（漏 124 个夹具里的 4 红）。
+#   报 vk 绿必须带这一行：主套件跑没跑、独立夹具共几个 / 本次跑几个 / 跳过几个。红了也先打它再退
+vk_tally() {
+    local all=("$repo"/android/tests/vk/standalone/*.sh) n=${#vk_fixtures[@]}
+    echo "【vk 分母】主套件$(part_main && echo 跑了 || echo 没跑)；独立夹具共 ${#all[@]} 个，本次跑 $((n - vk_fixture_na)) 个、不适用 ${vk_fixture_na} 个、跳过 $(( ${#all[@]} - n )) 个$([ "$vk_part" = main ] && echo "（S2A_VK_PART=main 不跑独立夹具；要全量不设 S2A_VK_PART）")"
+}
 part_has() { case " ${vk_fixtures[*]-} " in *"/standalone/$1.sh "*) return 0 ;; esac; return 1; }   # 本次默认档含这个独立夹具
 if [ "$mode" = --list ]; then
     if part_main; then echo main; fi
@@ -385,6 +391,7 @@ if [ -z "$mode" ]; then
 fi
 if [ -z "$mode" ] && ! part_main; then   # 只跑独立夹具的那几份到此为止，主套件由 S2A_VK_PART=main 那份跑
     echo "独立夹具 ${vk_part#*:}：跑了 $((${#vk_fixtures[@]} - vk_fixture_na)) 个，红 ${#vk_fixture_reds[@]} 个$([ "$vk_fixture_na" = 0 ] || echo "，不适用 ${vk_fixture_na} 个")"
+    vk_tally
     if [ ${#vk_fixture_reds[@]} -gt 0 ]; then echo "【红】独立夹具红 ${#vk_fixture_reds[@]} 个：${vk_fixture_reds[*]}" >&2; exit 1; fi
     exit 0
 fi
@@ -1294,6 +1301,17 @@ if ! grep -q "C907 保留路径管线缓存落盘：已核对" "$out/log"; then
     echo "【红】没跑到 C907（停局保留会话时的管线缓存落盘）" >&2
     exit 1
 fi
+# C907 写盘节流：正常速度、写盘拖 1.5 秒都要绿，且原先的 1 秒时限下负对照真读到「已开写未写完」（12-27 runner 上的连红）
+for c907_arm in "写盘拖 0 ms、等待时限 60000 ms" "写盘拖 1500 ms、等待时限 60000 ms" "写盘拖 1500 ms、等待时限 1000 ms"; do
+    if ! grep -q "C907 局中节流不写放大（${c907_arm}）" "$out/log"; then
+        echo "【红】没跑到 C907 局中节流（${c907_arm}）" >&2
+        exit 1
+    fi
+done
+if ! grep -q "C907 慢写盘负对照：时限 1000 ms 读到 saves +1 ok +0" "$out/log"; then
+    echo "【红】C907 慢写盘负对照没读到「已开写未写完」：注入的 1.5 秒写盘延迟没生效，慢写盘那遍证明不了时限够宽" >&2
+    exit 1
+fi
 if ! grep -q "C205 图形管线散列表：增长 / 多次翻倍 / 增长失败沿用旧表 / 逐字节逐字段 / 先比散列 / 两条退路已核对" "$out/log"; then
     echo "【红】没跑到 C205（图形管线散列表：增长重排、起始 16 桶多次翻倍、增长分配失败沿用旧表、散列覆盖每个字节 / 字段、先比存下的散列、两条退路）" >&2
     exit 1
@@ -1427,6 +1445,7 @@ if [ -z "$mode" ]; then
     S2A_TEST_NVK_DQ=1 bash "$repo/android/tests/vk/run.sh" --present-only
 fi
 
+if [ -z "$mode" ]; then vk_tally; fi
 if [ ${#vk_fixture_reds[@]} -gt 0 ]; then echo "【红】独立夹具红 ${#vk_fixture_reds[@]} 个：${vk_fixture_reds[*]}" >&2; exit 1; fi
 
 # 计算读回未证（见上）：其余全部跑完且没有红，整步仍按「环境验不了这一项」退 75

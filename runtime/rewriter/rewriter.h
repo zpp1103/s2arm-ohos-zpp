@@ -36,6 +36,9 @@ typedef struct {
   /* 1：不做「独占存补 release」（LL/SC 环里的 stxr* / stxp → stlxr* / stlxp，见 rewriter.c rel_upgrade）；0 = 做（缺省）。
    * 命令行只在 S2A_REWRITE_REL=0 时置 1。 */
   int rel_off;
+  /* 1：不做 OHOS 纯叶函数本地 x18 寄存器重命名（见 rewriter.c x18_leaf_rename）；0 = 做（缺省，仅 OHOS 生效，苹果/安卓逐字节不变）。
+   * 命令行只在 S2A_REWRITE_X18_RENAME=0 时置 1。 */
+  int x18_rename_off;
 } s2a_rewrite_options;
 int s2a_rewrite_files_with_options(const s2a_rewrite_request* request,
                                  const s2a_rewrite_options* options, FILE* log);

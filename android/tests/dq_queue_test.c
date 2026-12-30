@@ -224,7 +224,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
 static _Thread_local int g_pd_replay_dispatch;
 static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)writes; }
 // 后端的命令池放回规则按每条命令计数（pd_count_cb）、描述符池余量在池重置时清零（dpool_refill）：本夹具不建池、不登记命令缓冲，桩为空
-static void pd_count_cb(VkCommandBuffer cb) { (void)cb; }
+static void pd_count_cb(VkCommandBuffer cb, unsigned op) { (void)cb; (void)op; }
 static void dpool_refill(VkDescriptorPool p) { (void)p; }
 
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----

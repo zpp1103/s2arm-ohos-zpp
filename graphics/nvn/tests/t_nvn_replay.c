@@ -136,6 +136,7 @@ static int g_flag_land_merge = 1;  // 用例设：开关 nvk_land_merge 的值�
 static int g_flag_buf_dirtylog = -1, g_dirtylog_dflt = -1;   // 用例设：开关 nvk_buf_dirtylog（-1 = 没设，取产品写的缺省；--dirtylog-off 整套以 0 跑一遍）。受跟踪的池都有替身日志，见「脏页追加日志替身」
 static int g_flag_land_noresync = -1;
 static int g_flag_mirror2_max_mb = -1;
+static int g_flag_land_check = -1;   // 用例设：开关 nvk_land_check 的值（-1 = 没设，取产品缺省）
 static int g_flag_vf_key = 1;      // 用例设：开关 nvk_vf_key 的值（缺省同产品：视图表按存储认视图）；每 256 次取视图重读一次，换值后要用 vf_push() 推一下
 static int g_flag_vf_sets = 1024;   // 用例设：视图表组数（复位时读；钉满整表的用例设 128 = 旧容量，3000 个视图才填得满）
 static int g_flag_ub_steal = -1;   // 用例设：开关 nvk_ub_fill_steal（-1 = 缺省）；rp_draw 缓存它，换值后要 pass_fresh（会话重开清缓存）
@@ -146,6 +147,7 @@ static int g_hot_flag_reads;   // 每笔绘制要看的三个开关（nvk_clear_
 static int g_flag_ub_opt = -1;     // 用例设：开关 nvk_ub_opt（-1 = 缺省）
 static int g_pass_flag_reads;  // 开通道 / 换目标路径上待缓存的开关被读了多少次
 static int g_flag_split_pass = -1, g_flag_diag_load_dc, g_flag_diag_store_dc;   // 用例设：开关 nvk_split_pass（-1 = 缺省）、诊断开关 nvk_diag_load_dontcare / nvk_diag_store_dontcare
+static int g_flag_split_passes, g_flag_split_passes_wait;   // 用例设：按通道数切段实验开关 nvk_split_passes / nvk_split_passes_wait（默认 0=关）
 static int g_flag_pool_stats;   // 用例设：开关 pool_stats（缺省同产品：关）
 static int g_flag_gland;   // 用例设：开关 nvk_tex_gpu_land（产品缺省开；这里缺省 0：别的用例不受按需落回的推迟影响）
 static int g_flag_gland_eager;   // 用例设：开关 nvk_gland_eager（主动落回；产品缺省开，这里缺省 0：按需落回各用例照原样验）
@@ -196,6 +198,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_split_pass_occ") && g_test_occ >= 0) return g_test_occ;
     if (!strcmp(name, "nvk_split_seg_draws")) return g_test_seg;
     if (!strcmp(name, "nvk_split_dispatch")) return g_test_dispatch;
+    if (!strcmp(name, "nvk_split_passes")) return g_flag_split_passes;
+    if (!strcmp(name, "nvk_split_passes_wait")) return g_flag_split_passes_wait;
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
     if (!strcmp(name, "nvk_diag")) return g_perf_diag_flag;
@@ -228,6 +232,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_clear_skip_zero")) return g_flag_clear_skip_zero < 0 ? dflt : g_flag_clear_skip_zero;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_mirror2_max_mb")) return g_flag_mirror2_max_mb < 0 ? dflt : g_flag_mirror2_max_mb;
+    if (!strcmp(name, "nvk_land_check")) return g_flag_land_check < 0 ? dflt : g_flag_land_check;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
     if (!strcmp(name, "nvk_spill")) return g_flag_spill;
@@ -745,10 +750,10 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) {
 #endif
     return g_dirty_written > stamp;
 }
-enum { BLOCK_TEST_PAGES = 256, BLOCK_TEST_ALIGN = 64 * PG };
+enum { BLOCK_TEST_PAGES = 256, BLOCK_TEST_PAGES_MAX = BLOCK_TEST_PAGES + 64, BLOCK_TEST_ALIGN = 64 * PG };
 static _Alignas(4096) uint8_t g_block_arena[(BLOCK_TEST_PAGES + 64) * PG];
 static uint8_t *g_block_mem;
-static uint64_t g_block_gen[BLOCK_TEST_PAGES], g_block_pages_examined;
+static uint64_t g_block_gen[BLOCK_TEST_PAGES_MAX], g_block_pages_examined;
 size_t nvn_dirty_page_size(void) { return PG; }
 // 不受写跟踪的池（用例用 g_pg_tracked=0 设）没有跟踪区间：真实现里也是返回 NULL，靠它判「每次使用都整段同步」。
 static size_t g_span_len = BLOCK_TEST_PAGES * PG;   // 用例收窄：登记的「池」比 g_block_mem 段短，越过池尾的查询没跟踪句柄
@@ -765,13 +770,16 @@ const void *nvn_dirty_span(const void *addr, size_t len) {
     if (g_block_mem && a >= (uintptr_t)g_block_mem && e <= (uintptr_t)g_block_mem + g_span_len) return g_block_mem;
     return a >= (uintptr_t)g_pmem && e <= (uintptr_t)g_pmem + sizeof g_pmem ? g_pmem : NULL;
 }
-// 脏页位图替身：g_wp_on 开着时按 g_wp_dirty（g_block_mem 起算的页号）答，关着答 -1（「位图不可用」→ 调用方整张传，老用例行为不变）
-static int g_wp_on; static uint8_t g_wp_dirty[BLOCK_TEST_PAGES];
+// 脏页位图替身：g_wp_on 开着时按 g_wp_dirty（g_block_mem 起算的页号）答，关着答 -1（「位图不可用」→ 调用方整张传，老用例行为不变）。
+// span 为空同真实现：按地址自己找跟踪区间（写回落地 land_guarded 就是这样调的）。
+static int g_wp_on; static uint8_t g_wp_dirty[BLOCK_TEST_PAGES_MAX];
 long nvn_dirty_written_pages(const void *span, const void *addr, size_t len, uint64_t stamp, uint64_t *bits, size_t nbits) {
     (void)stamp;
-    if (!g_wp_on || !g_block_mem || span != g_block_mem || !len) return -1;
+    if (!g_wp_on || !g_block_mem || !len) return -1;
+    if (!span) span = nvn_dirty_span(addr, len);
+    if (span != g_block_mem) return -1;
     size_t p = (size_t)((const uint8_t *)addr - g_block_mem) / PG, q = (size_t)((const uint8_t *)addr + len - 1 - g_block_mem) / PG, n = q - p + 1;
-    if (q >= BLOCK_TEST_PAGES || n > nbits) return -1;
+    if (q >= BLOCK_TEST_PAGES_MAX || n > nbits) return -1;
     memset(bits, 0, (n + 63) / 64 * sizeof *bits);
     for (size_t i = 0; i < n; i++) if (g_wp_dirty[p + i]) bits[i >> 6] |= 1ull << (i & 63);
     return (long)n;
@@ -780,7 +788,7 @@ long nvn_dirty_page_gens(const void *span, const void *addr, size_t len, uint64_
     if (!span || !g_pg_tracked || g_block_unreliable) return -1;
     if (span == g_block_mem && g_block_mem) {
         size_t p = (size_t)((const uint8_t *)addr - g_block_mem) / PG, q = (size_t)((const uint8_t *)addr + len - 1 - g_block_mem) / PG;
-        if (q >= BLOCK_TEST_PAGES || q - p + 1 > n) return -1;
+        if (q >= BLOCK_TEST_PAGES_MAX || q - p + 1 > n) return -1;
         g_block_pages_examined += q - p + 1;
         for (size_t i = p; i <= q; i++) gens[i - p] = g_block_gen[i];
         return (long)(q - p + 1);
@@ -817,10 +825,10 @@ static int fake_log_manual(const void *span) { return g_log_fake_on && g_block_m
 static int fake_log_ok(const void *span) { return fake_log_manual(span) && !g_log_fake_bad && !g_block_unreliable; }
 static uint64_t *auto_gens(const void *span, size_t *n, uintptr_t *base) {
     if (span == g_pmem) { *n = NPG; *base = (uintptr_t)g_pmem; return g_pg_gen; }
-    if (g_block_mem && span == g_block_mem) { *n = BLOCK_TEST_PAGES; *base = (uintptr_t)g_block_mem; return g_block_gen; }
+    if (g_block_mem && span == g_block_mem) { *n = BLOCK_TEST_PAGES_MAX; *base = (uintptr_t)g_block_mem; return g_block_gen; }
     return NULL;
 }
-struct auto_log { const void *span; uint64_t map, ident, head; uint64_t seen[BLOCK_TEST_PAGES]; struct { uintptr_t a, b; } ev[AUTO_LOG_CAP]; };
+struct auto_log { const void *span; uint64_t map, ident, head; uint64_t seen[BLOCK_TEST_PAGES_MAX]; struct { uintptr_t a, b; } ev[AUTO_LOG_CAP]; };
 static struct auto_log g_alog[2];
 static struct auto_log *auto_log(const void *span) {
     size_t n; uintptr_t base; uint64_t *gen = auto_gens(span, &n, &base);
@@ -9530,6 +9538,125 @@ static void t_autoflush(void) {
     CHECK(af_run(11, &b, &f0) == 1 && b == f0 + 64 && g_gdraws == 12);      // 不足一段的笔数：整次提交一段
     rp_split_draws = keep; pass_fresh();
 }
+// 按通道数中途交段（nvk_split_passes / nvk_split_passes_wait）：
+// 模拟场景切换时几百个 1 笔低绘制 RenderPass 攒在同一提交里——按绘制笔数（300）不切段，开 nvk_split_passes 后按通道数切段，
+// 开 nvk_split_passes_wait 后限制在途切段数并等待较早切段信号，同时仍遵守 SUB_STEP-16 预留边界。
+static void t_split_passes(void) {
+    int keep = rp_split_draws; rp_split_draws = 300;
+    pass_fresh();
+    tex_t A = mk_tex(111, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0), B = mk_tex(112, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    const tex_t *aa[1] = {&A}, *bb[1] = {&B};
+    // 预热 A/B，避免首用清零前置段占用本轮 mid 槽
+    static stream warm, s;
+    memset(&warm, 0, sizeof warm); q_env(&warm);
+    put_set_rt_n(&warm, aa, 1, NULL); q_draw(&warm);
+    put_set_rt_n(&warm, bb, 1, NULL); q_draw(&warm); end(&warm);
+    submit1(&warm); fake_complete(NVN_GPU_DONE_OK);
+
+    // 10 个交替 1-draw RenderPass（总绘制 10 笔 << 300）
+    memset(&s, 0, sizeof s);
+    for (int i = 0; i < 10; i++) {
+        put_set_rt_n(&s, (i & 1) ? bb : aa, 1, NULL);
+        q_draw(&s);
+    }
+    end(&s);
+
+    // 1) 默认关闭（0）：不切段，只交 1 个主段，不触发背压等待
+    g_flag_split_passes = 0; g_flag_split_passes_wait = 0;
+    g_gdraws = 0; g_npd = 0; g_npend = 0; g_wait_calls = 0;
+    int c0 = g_main_commits; uint64_t f0 = nvn_be_last_fence();
+    nvn_be_sub_begin(); nvn_be_exec(s.b); nvn_be_sub_commit();
+    CHECK(g_main_commits - c0 == 1 && g_gdraws == 10 && g_npd == 10 && g_wait_calls == 0);
+    CHECK(nvn_be_last_fence() == f0 + 64);
+    fake_complete(NVN_GPU_DONE_OK);
+
+    // 2) nvk_split_passes=3, wait=0：第 3/6/9 个通道后各切一次 + 末段共 4 个主段，0 次等待
+    g_flag_split_passes = 3; g_flag_split_passes_wait = 0;
+    g_gdraws = 0; g_npd = 0; g_npend = 0; g_wait_calls = 0;
+    c0 = g_main_commits; f0 = nvn_be_last_fence();
+    nvn_be_sub_begin(); nvn_be_exec(s.b); nvn_be_sub_commit();
+    CHECK(g_main_commits - c0 == 4 && g_gdraws == 10 && g_npd == 10 && g_wait_calls == 0);
+    CHECK(nvn_be_last_fence() == f0 + 64);
+    fake_complete(NVN_GPU_DONE_OK);
+
+    // 3) nvk_split_passes=3, wait=1：同样 4 个主段，且第 2/3 次切段分别等前第 1 段（f0+1、f0+2）
+    g_flag_split_passes = 3; g_flag_split_passes_wait = 1;
+    g_gdraws = 0; g_npd = 0; g_npend = 0; g_wait_calls = 0; g_auto_done = 1;
+    c0 = g_main_commits; f0 = nvn_be_last_fence();
+    nvn_be_sub_begin(); nvn_be_exec(s.b); nvn_be_sub_commit();
+    g_auto_done = 0;
+    CHECK(g_main_commits - c0 == 4 && g_gdraws == 10 && g_npd == 10);
+    CHECK(g_wait_calls == 2 && g_wait_target[0] == f0 + 1 && g_wait_target[1] == f0 + 2);
+    CHECK(nvn_be_last_fence() == f0 + 64);
+    fake_complete(NVN_GPU_DONE_OK);
+
+    // 4) 预留边界（SUB_STEP-16 = 48）：前置段先用掉 48 个中间值后，即使 nvk_split_passes=1 也不得继续切段
+    g_flag_split_passes = 1; g_flag_split_passes_wait = 0;
+    g_gdraws = 0; g_npd = 0; g_npend = 0; g_wait_calls = 0;
+    nvn_be_sub_begin();
+    const uint64_t base = nvn_be_last_fence();
+    for (int i = 1; i <= 48; ++i) {
+        CHECK(rp_pre_cmd() != NULL && rp_pre_flush() == base + (uint64_t)i);
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+    c0 = g_main_commits;
+    nvn_be_exec(s.b);
+    CHECK(g_main_commits == c0);   // 中途不得切段
+    nvn_be_sub_commit();
+    CHECK(g_main_commits == c0 + 1 && g_gdraws == 10 && g_npd == 10);
+    fake_complete(NVN_GPU_DONE_OK);
+
+    // 5) 剩余中间值感知阶梯放宽（g_mid >= 24 时 ×2，g_mid >= 36 时 ×3）：
+    //    构造 13 个交替 1-draw 通道流 s13（总绘制 13 笔）：
+    //      · 固定 thr=3 会切 4 次（5 主段）；
+    //      · g_mid=24 时 eff=6：在第 7 / 第 13 个 OP_SET_RT 各切 1 次（3 主段），wait=1 触发 1 次背压等（等第 1 次切段 b24+25）；
+    //      · g_mid=36 时 eff=9：仅在第 10 个 OP_SET_RT 切 1 次（2 主段），严格区别于 ×2（3 主段）与 ×1（5 主段）。
+    {
+        static stream s13;
+        memset(&s13, 0, sizeof s13);
+        for (int i = 0; i < 13; i++) {
+            put_set_rt_n(&s13, (i & 1) ? bb : aa, 1, NULL);
+            q_draw(&s13);
+        }
+        end(&s13);
+
+        uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
+        g_flag_split_passes = 3; g_flag_split_passes_wait = 1;
+        g_gdraws = 0; g_npd = 0; g_npend = 0; g_wait_calls = 0; g_auto_done = 1;
+        nvn_be_sub_begin();
+        const uint64_t b24 = nvn_be_last_fence();
+        for (int i = 1; i <= 24; ++i) {
+            CHECK(rp_pre_cmd() != NULL && rp_pre_flush() == b24 + (uint64_t)i);
+        }
+        c0 = g_main_commits;
+        nvn_be_exec(s13.b);
+        nvn_be_sub_commit();
+        g_auto_done = 0;
+        rp_perf_take(pf);
+        CHECK(g_main_commits - c0 == 3 && g_gdraws == 13 && g_npd == 13);
+        CHECK(g_wait_calls == 1 && g_wait_target[0] == b24 + 25);
+        CHECK(pf[RP_PERF_SPLIT_RESERVED] == 0);
+        fake_complete(NVN_GPU_DONE_OK);
+
+        g_flag_split_passes = 3; g_flag_split_passes_wait = 0;
+        g_gdraws = 0; g_npd = 0; g_npend = 0; g_wait_calls = 0;
+        nvn_be_sub_begin();
+        const uint64_t b36 = nvn_be_last_fence();
+        for (int i = 1; i <= 36; ++i) {
+            CHECK(rp_pre_cmd() != NULL && rp_pre_flush() == b36 + (uint64_t)i);
+            fake_complete(NVN_GPU_DONE_OK);
+        }
+        c0 = g_main_commits;
+        nvn_be_exec(s13.b);
+        nvn_be_sub_commit();
+        rp_perf_take(pf);
+        CHECK(g_main_commits - c0 == 2 && g_gdraws == 13 && g_npd == 13 && pf[RP_PERF_SPLIT_RESERVED] == 0);
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+
+    g_flag_split_passes = 0; g_flag_split_passes_wait = 0; g_wait_calls = 4;
+    rp_split_draws = keep; pass_fresh();
+}
 // 用真实前置提交消耗中间栅栏值；替身只在测试明确推进完成回调时变空闲。
 static void t_split_limits(int idle) {
     g_test_idle_split = idle;
@@ -12530,27 +12657,50 @@ static void t_mirror_no_switch(void) {
 
 static void t_mirror_cap(void) {
     const int saved_dirtylog = g_flag_buf_dirtylog;
-    for (unsigned test = 0; test < 3; test++) {
+    for (unsigned test = 0; test < 5; test++) {
         pass_fresh();
+        memset(g_block_gen, 0, sizeof g_block_gen);
         g_pg_tracked = g_buf_cpu_auto = 1;
         g_flag_buf_dirtylog = 0;
-        g_flag_mirror2_max_mb = test == 2 ? 2 : -1;
+        // test 0：缺省档、256 页（1 MiB）池冲突 → 按需扩建；
+        // test 1：缺省档、320 页（超旧 1 MiB 上限）池整段绑定（> 256 页）冲突 → 也扩建（红在修前：旧缺省按池大小封顶 1 MiB 不扩建，读到旧内容；
+        //   只把上限调大、冲突判定仍只认 256 页内也一样红）；冲突前上一份在途但页没改 → 不扩建；
+        // test 2：显式 nvk_mirror2_max_mb=2、257 页 ≤ 上限 → 扩建；
+        // test 3：显式 nvk_mirror2_max_mb=1、257 页 > 上限 → 不扩建（上限开关仍是显存紧张时的退路）；
+        // test 4：缺省档、320 页静态池（上一份在途、页没被 CPU 改）→ 不扩建，只有一份。
+        g_flag_mirror2_max_mb = (test <= 1 || test == 4) ? -1 : test == 2 ? 2 : 1;
         g_block_mem = g_block_arena;
         const uint64_t base = (uintptr_t)g_block_mem;
-        g_span_len = (BLOCK_TEST_PAGES + (test != 0)) * PG;
+        const size_t pages = test == 0 ? BLOCK_TEST_PAGES : (test <= 1 || test == 4) ? BLOCK_TEST_PAGES_MAX : BLOCK_TEST_PAGES + 1;
+        const uint64_t span = pages * PG;
+        g_span_len = span;
         nvn_be_pool_add(g_block_mem, g_span_len);
         const int before = g_buf_creates;
         nvn_gpu_buf a = NULL, b = NULL;
         mirror_dirty(g_block_mem, g_block_gen, 0, 0x11);
         nvn_be_sub_begin();
-        CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &a, NULL) && a);
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, span, &a, NULL) && a);
         nvn_be_sub_commit();
-        mirror_dirty(g_block_mem, g_block_gen, 0, 0x22);
-        nvn_be_sub_begin();
-        CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &b, NULL) && b);
-        if (test == 1) CHECK(b == a && g_buf_creates == before + 1);
-        else CHECK(b != a && g_buf_creates == before + 2);
-        nvn_be_sub_commit();
+        if (test == 1) {
+            nvn_be_sub_begin();
+            CHECK(rp_buf_resolve(&g_fake_cmd, base, span, &b, NULL) && b == a);   // 不冲突（没改页）：仍是一份
+            CHECK(g_buf_creates == before + 1);
+            nvn_be_sub_commit();
+        }
+        if (test != 4) {
+            mirror_dirty(g_block_mem, g_block_gen, 0, 0x22);
+            const int creates0 = g_buf_creates;
+            nvn_be_sub_begin();
+            CHECK(rp_buf_resolve(&g_fake_cmd, base, span, &b, NULL) && b);
+            if (test == 3) CHECK(b == a && g_buf_creates == creates0);
+            else CHECK(b != a && g_buf_creates == before + 2);
+            nvn_be_sub_commit();
+        } else {
+            nvn_be_sub_begin();
+            CHECK(rp_buf_resolve(&g_fake_cmd, base, span, &b, NULL) && b == a);
+            CHECK(g_buf_creates == before + 1);
+            nvn_be_sub_commit();
+        }
         fake_complete(NVN_GPU_DONE_OK);
         nvn_be_pool_del(g_block_mem);   // 区首登记的池用完即删：留着会整段盖住后面用例在对齐处登记的池（见 block_mem_take）
         g_span_len = BLOCK_TEST_PAGES * PG;
@@ -12560,6 +12710,93 @@ static void t_mirror_cap(void) {
         g_buf_cpu_auto = 0;
         pass_fresh();
     }
+}
+
+// GPU 写回落地保护（RM-22）：登记一段 [0, 4 页) 的 GPU 写，登记之后游戏自己写第 1 页（整页在段内）。
+//   缺省（按页保护）：落地跳过游戏写过的整页 → 第 1 页保留游戏内容 0xEE，其余页落 GPU 写回内容 0xA5；
+//   nvk_land_check=0（旧行为）与 =1（只核对不保护）：整段回写，第 1 页被盖回 0xA5。
+static void t_land_page_guard(void) {
+    const int saved_dirtylog = g_flag_buf_dirtylog;
+    for (unsigned test = 0; test < 3; test++) {
+        pass_fresh();
+        memset(g_block_gen, 0, sizeof g_block_gen); memset(g_wp_dirty, 0, sizeof g_wp_dirty);
+        g_pg_tracked = g_buf_cpu_auto = 1;
+        g_flag_buf_dirtylog = 0;
+        g_flag_land_check = test == 0 ? -1 : test == 1 ? 0 : 1;
+        g_block_mem = block_mem_take();
+        g_span_len = 4 * PG;
+        const uint64_t base = (uint64_t)(uintptr_t)g_block_mem;
+        nvn_be_pool_add(g_block_mem, g_span_len);
+        for (size_t pg = 0; pg < 4; pg++) mirror_dirty(g_block_mem, g_block_gen, pg, 0x11);
+        nvn_be_sub_begin();
+        nvn_gpu_buf mir = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, 4 * PG, &mir, NULL) && mir && mir->cpu);
+        uint64_t key = 0;
+        const uint64_t id = rp_buf_gpu_write_note(base, 4 * PG, &key);
+        CHECK(id && key == base);
+        if (mir && mir->cpu) memset(mir->cpu, 0xA5, 4 * PG);   // GPU 写的结果（落回源）
+        mirror_dirty(g_block_mem, g_block_gen, 1, 0xEE);       // 登记之后游戏自己写第 1 页
+        g_dirty_written = g_dirty_now;
+        g_wp_on = 1; g_wp_dirty[1] = 1;
+        rp_buf_gpu_write_land(key, id, 1);
+        if (test == 0) CHECK(g_block_mem[0] == 0xA5 && g_block_mem[PG] == 0xEE && g_block_mem[2 * PG] == 0xA5 && g_block_mem[3 * PG] == 0xA5);
+        else CHECK(g_block_mem[0] == 0xA5 && g_block_mem[PG] == 0xA5);
+        if (test == 0) CHECK(g_block_mem[2 * PG - 1] == 0xEE && g_block_mem[3 * PG - 1] == 0xA5);
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        g_wp_on = 0; memset(g_wp_dirty, 0, sizeof g_wp_dirty);
+        nvn_be_pool_del(g_block_mem);
+        g_span_len = BLOCK_TEST_PAGES * PG;
+        g_block_mem = NULL;
+        g_flag_buf_dirtylog = saved_dirtylog;
+        g_flag_land_check = -1;
+        g_buf_cpu_auto = 0;
+        pass_fresh();
+    }
+}
+// 按页保护（缺省开）下两笔跨提交的 GPU 写回 A、B 罩同一段，A 在 B 登记之后才落地：A 落地写游戏内存，
+//   脏页层照样记这些页被写（真实现缺页或别名写都推代号），B 落地时不能把它当成「登记后游戏写过」而跳过——
+//   跳过就把 B 的 GPU 结果丢了，游戏读到 A 的旧结果。期望：B 整段落，四页都是 B 的值。
+static void t_land_chain_guard(void) {
+    const int saved_dirtylog = g_flag_buf_dirtylog;
+    pass_fresh();
+    memset(g_block_gen, 0, sizeof g_block_gen); memset(g_wp_dirty, 0, sizeof g_wp_dirty);
+    g_pg_tracked = g_buf_cpu_auto = 1;
+    g_flag_buf_dirtylog = 0;
+    g_block_mem = block_mem_take();
+    g_span_len = 4 * PG;
+    const uint64_t base = (uint64_t)(uintptr_t)g_block_mem;
+    nvn_be_pool_add(g_block_mem, g_span_len);
+    for (size_t pg = 0; pg < 4; pg++) mirror_dirty(g_block_mem, g_block_gen, pg, 0x11);
+    nvn_gpu_buf mir = NULL, mir2 = NULL;
+    uint64_t key_a = 0, key_b = 0;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 4 * PG, &mir, NULL) && mir && mir->cpu);
+    const uint64_t id_a = rp_buf_gpu_write_note(base, 4 * PG, &key_a);
+    nvn_be_sub_commit();
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 4 * PG, &mir2, NULL) && mir2 && mir2->cpu);
+    const uint64_t id_b = rp_buf_gpu_write_note(base, 4 * PG, &key_b);
+    nvn_be_sub_commit();
+    CHECK(id_a && id_b && id_a != id_b && key_a == base && key_b == base);
+    if (mir && mir->cpu) memset(mir->cpu, 0xA1, 4 * PG);   // A 的 GPU 结果
+    rp_buf_gpu_write_land(key_a, id_a, 1);
+    CHECK(g_block_mem[0] == 0xA1 && g_block_mem[PG] == 0xA1);
+    // A 的落地写进了这四页：脏页层把它们记成登记 B 之后被写过（真实现：缺页处理 / nvn_dirty_rw_written 推代号）
+    g_dirty_written = ++g_dirty_now;
+    g_wp_on = 1; for (size_t pg = 0; pg < 4; pg++) g_wp_dirty[pg] = 1;
+    if (mir2 && mir2->cpu) memset(mir2->cpu, 0xB2, 4 * PG);   // B 的 GPU 结果
+    rp_buf_gpu_write_land(key_b, id_b, 1);
+    CHECK(g_block_mem[0] == 0xB2 && g_block_mem[PG] == 0xB2 && g_block_mem[2 * PG] == 0xB2 && g_block_mem[4 * PG - 1] == 0xB2);
+    fake_complete(NVN_GPU_DONE_OK);
+    fake_complete(NVN_GPU_DONE_OK);
+    g_wp_on = 0; memset(g_wp_dirty, 0, sizeof g_wp_dirty);
+    nvn_be_pool_del(g_block_mem);
+    g_span_len = BLOCK_TEST_PAGES * PG;
+    g_block_mem = NULL;
+    g_flag_buf_dirtylog = saved_dirtylog;
+    g_buf_cpu_auto = 0;
+    pass_fresh();
 }
 
 static void finish_write(void *arg, int ok) { *(int *)arg = ok; }
@@ -18797,6 +19034,8 @@ int main(int argc, char **argv) {
         t_mirror_on_demand();
         t_mirror_no_switch();
         t_mirror_cap();
+        t_land_page_guard();
+        t_land_chain_guard();
         printf("mirror on demand: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
@@ -19012,6 +19251,7 @@ int main(int argc, char **argv) {
     CASE(t_pass_unrenderable_shadow);
     CASE(t_pass_bc_shadow_3d);
     CASE(t_autoflush);
+    CASE(t_split_passes);
     CASE(t_split_pass);
     CASE(t_split_pass_occl);
     CASE(t_split_dispatch);
@@ -19028,6 +19268,8 @@ int main(int argc, char **argv) {
     CASE(t_mirror_on_demand);
     CASE(t_mirror_no_switch);
     CASE(t_mirror_cap);
+    CASE(t_land_page_guard);
+    CASE(t_land_chain_guard);
     CASE(t_tex_fact_gens);
     CASE(t_pass_target_persists);
     CASE(t_pass_switch_and_partial);

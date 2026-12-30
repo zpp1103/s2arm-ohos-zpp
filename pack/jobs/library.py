@@ -722,7 +722,10 @@ def require_local(path):
 
 FOREIGN_MESSAGE = ("这个文件夹里已有别的文件。S2Arm 只在自己建的文件和子文件夹里读写，不改也不删它们；"
                    "以后「搬游戏库」时它们会跟着一起搬到新位置。仍要用这个文件夹吗？不想这样就选一个空文件夹。")
-MOVE_SKIP = {".DS_Store", ".catalog.lock", ".execution.lock", ".store-meta.lock", ".s2arm-moving"}   # 锁文件要留到搬完；.DS_Store 系统会再生成
+TRASH = ".s2a-trash"   # 每个存放位置根下：删除 / 清缓存 / 启动清扫先把要删的整块挪进来（锁内，同盘改名），真删交后台（trash_background）
+TRASH_LOCK = ".trash-sweep.lock"   # 私有目录下：后台删回收站（trash_bg.py）同一时刻只跑一个
+# 回收站不搬（里面全是要删的；后台可能正在删它）：搬完在旧位置当场删掉
+MOVE_SKIP = {".DS_Store", ".catalog.lock", ".execution.lock", ".store-meta.lock", ".s2arm-moving", TRASH}   # 锁文件要留到搬完；.DS_Store 系统会再生成
 
 
 def _looks_like_library(root):
@@ -1051,6 +1054,8 @@ def move_library(c, source):
         (source / name).unlink(missing_ok=True)
     with contextlib.suppress(OSError):
         _discard(source / ".s2arm-work")   # 工作目录回私有目录后剩的，都是能重新生成的
+    with contextlib.suppress(OSError):
+        _discard(source / TRASH)   # 没搬的回收站（MOVE_SKIP）：后台同时在删也无妨（删到已不在的项当删完）
     with contextlib.suppress(OSError):
         source.rmdir()
     return info
@@ -1436,43 +1441,120 @@ class _CloneInfo:
             return None
 
 
-def disk_bytes(roots, device, skip_names=(), skip_under=(), state=None):
+class _BulkList:
+    """macOS getattrlistbulk：一次系统调用拿回一个目录里几百项的名字、inode、已分配字节、克隆信息（逐项 lstat + getattrlist 每个文件两次）。
+    实测（6 万个假文件，M1 Pro 内置盘，已进缓存，5 次取中位）：逐项 526 ms，整批 204 ms，量出的字节完全相同。
+    这个目录整批读不了（非 macOS、文件系统不支持、系统回错）→ None，调用方照旧逐项读"""
+    _fn = None
+
+    @classmethod
+    def get(cls, path):
+        if sys.platform != "darwin":
+            return None
+        if cls._fn is None:
+            import ctypes, struct
+            libc = ctypes.CDLL(None, use_errno=True)
+            # sys/attr.h：RETURNED_ATTRS | ERROR | NAME | DEVID | OBJTYPE | FILEID；文件 LINKCOUNT | ALLOCSIZE；扩展 PRIVATESIZE | CLONEID | CLONE_REFCNT
+            common, files, ext = 0x80000000 | 0x20000000 | 0x1 | 0x2 | 0x8 | 0x02000000, 0x1 | 0x4, 0x8 | 0x100 | 0x1000
+            req = struct.pack("<HHIIIII", 5, 0, common, 0, 0, files, ext)
+            size = 1 << 18
+            head, u32, i32u32, u64, i64, clone = (struct.Struct("<" + f).unpack_from for f in ("6I", "I", "iI", "Q", "q", "qQI"))
+
+            def fn(folder):
+                out, buf = [], ctypes.create_string_buffer(size)
+                fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    while True:
+                        n = libc.getattrlistbulk(fd, req, buf, size, ctypes.c_uint64(0x20))   # FSOPT_ATTR_CMN_EXTENDED
+                        if n < 0:
+                            return None
+                        if n == 0:
+                            return out
+                        raw, at = memoryview(buf), 0
+                        for _ in range(n):
+                            length, rc, _, _, rf, rx = head(raw, at)
+                            q = at + 24
+                            if rc & 0x20000000:   # 这一项系统读不出来：整个目录改逐项读
+                                return None
+                            if rc & 0x0200000B != 0x0200000B:
+                                return None
+                            off, count = i32u32(raw, q)
+                            name = os.fsdecode(bytes(raw[q + off:q + off + count - 1]))
+                            dev, kind = i32u32(raw, q + 8)
+                            ino = u64(raw, q + 16)[0]
+                            path, q = folder + os.sep + name, q + 24
+                            at += length
+                            if kind == 2 or rf & files != files:   # 目录（分配字节、挂载点的卷号以 lstat 为准）和没给全文件属性的
+                                out.append(path)
+                                continue
+                            links, alloc = u32(raw, q)[0], i64(raw, q + 4)[0]
+                            got = clone(raw, q + 12) if kind == 1 and alloc and rx & ext == ext else None
+                            out.append((path, dev, ino, "l" if kind == 5 else "f", alloc, links, got))
+                finally:
+                    os.close(fd)
+            cls._fn = fn
+        try:
+            return cls._fn(path)
+        except (OSError, ValueError, AttributeError):
+            return None
+
+
+def _node(path):
+    """一项 → (路径, 卷, inode, 类别 d 目录 / l 软链 / f 其余, 已分配字节, 硬链接数, 克隆信息)；读不到 → None"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    blocks = getattr(st, "st_blocks", None)
+    alloc = blocks * 512 if blocks is not None else st.st_size
+    kind = "d" if stat.S_ISDIR(st.st_mode) else "l" if stat.S_ISLNK(st.st_mode) else "f"
+    return path, st.st_dev, st.st_ino, kind, alloc, st.st_nlink, _CloneInfo.get(path) if stat.S_ISREG(st.st_mode) and alloc else None
+
+
+def _children(folder, memo=None):
+    """目录里的各项（_node 的形状）。memo（{目录: 各项}）：量同一批目录几遍时传同一份，每个目录只读一次盘"""
+    if memo is not None and folder in memo:
+        return memo[folder]
+    listed = _BulkList.get(folder)
+    if listed is None:
+        try:
+            with os.scandir(folder) as it:
+                listed = [e.path for e in it]
+        except OSError:
+            listed = []
+    out = [n for n in (_node(x) if isinstance(x, str) else x for x in listed) if n]
+    if memo is not None:
+        memo[folder] = out
+    return out
+
+
+def disk_bytes(roots, device, skip_names=(), skip_under=(), state=None, memo=None, gone=()):
     """这些目录在 device 卷上实际分配的字节：按 (卷, inode) 去重（硬链接只算一次；多个根互相包含也只算一次），
     不跟软链（原件软链、RomFS 存储链接）、不跨到别的卷（私有目录在内置盘时不计入外接盘游戏库的账）。
     APFS 克隆（#303）：同一克隆族（_CloneInfo）的共享块只算一次——每份记独占字节，族的共享部分取最大一份加一次；
     取不到克隆信息的文件照 st_blocks 算。skip_names / skip_under 只用于按部分分账。
     state（sizes.measure 分部分量一款时传同一个 {}）：几次调用共用「见过的 inode」与「克隆族已记的共享块」——硬链接、克隆族跨部分也只算一次，
-    记在第一个碰到它的部分（#329：原先每部分各自去重，imageMac / imageIos / 解包共享的块各算一次，显示比实占多一两倍）"""
+    记在第一个碰到它的部分（#329：原先每部分各自去重，imageMac / imageIos / 解包共享的块各算一次，显示比实占多一两倍）。
+    memo 见 _children；gone：memo 记下之后才删掉的路径，当作已经不在（释放空间删完直接扣，不重扫）"""
     if state is None:
         state = {}
     seen, shared = state.setdefault("seen", set()), state.setdefault("shared", {})   # 克隆族号 → 已记的共享块字节（取各份最大）
-    total, stack, grow = 0, [os.fspath(r) for r in roots], {}
+    total, stack, grow = 0, [n for n in (_node(os.fspath(r)) for r in roots) if n], {}
     while stack:
-        path = stack.pop()
-        try:
-            st = os.lstat(path)
-        except OSError:
+        path, dev, ino, kind, alloc, _, clone = stack.pop()
+        if dev != device or kind == "l" or (dev, ino) in seen or path in gone:
             continue
-        if st.st_dev != device or stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) in seen:
+        if skip_names and os.path.basename(path) in skip_names and any(path.startswith(u + os.sep) for u in skip_under):
             continue
-        if os.path.basename(path) in skip_names and any(path.startswith(u + os.sep) for u in skip_under):
-            continue
-        seen.add((st.st_dev, st.st_ino))
-        blocks = getattr(st, "st_blocks", None)
-        alloc = blocks * 512 if blocks is not None else st.st_size
-        clone = _CloneInfo.get(path) if stat.S_ISREG(st.st_mode) and alloc else None
+        seen.add((dev, ino))
         if clone and clone[2] >= 2 and 0 <= clone[0] <= alloc:
             total += clone[0]
             if alloc - clone[0] > max(shared.get(clone[1], 0), grow.get(clone[1], 0)):
                 grow[clone[1]] = alloc - clone[0]
         else:
             total += alloc
-        if stat.S_ISDIR(st.st_mode):
-            try:
-                with os.scandir(path) as it:
-                    stack.extend(e.path for e in it)
-            except OSError:
-                pass
+        if kind == "d":
+            stack.extend(_children(path, memo))
     for cid, b in grow.items():   # 本次调用让这个族的共享块变大的部分才记到本次
         total += b - shared.get(cid, 0); shared[cid] = b
     return total
@@ -1778,7 +1860,8 @@ def require_game(c, game):
         for error in errors:
             c.report_failure(error)
         raise errors[-1]
-    wait_readable(c, [source_path(c, p) for p in selected_packages(game)])
+    absent = absent_sources(c, game)   # 走到这里还有不在的 = 解包能直接用，不读原件；还在的那几个照常先读一下
+    wait_readable(c, [q for q in (source_path(c, p) for p in selected_packages(game)) if q not in absent])
     wait_writable(c, c.work_root)
 
 
@@ -1849,6 +1932,47 @@ def lacks_base(game):
     return not any(p["type"] == "base" for p in selected_packages(game))
 
 
+def absent_sources(c, game):
+    """选中的原件里现在不在原处的：{位置: 包}，同一个文件只算一次"""
+    out = {}
+    for p in selected_packages(game):
+        source = source_path(c, p)
+        # 解包目录（format=dump/extract/loose）是目录，其余原件是文件
+        if not (source.is_dir() if p.get("format") in ("dump", "extract", "loose") else source.is_file()):
+            out.setdefault(source, p)
+    return out
+
+
+def packs_from_unpack(c, game):
+    """原件不在也能出包：留着的解包对得上（RomFS 腾进 IMG 的也算，出包时拷回），后面各步都从它往下做。
+    多程序合集不算：解包只有序号 0，其余序号每次都要从原件解。判不出来就照缺原件处理"""
+    from build import extract_valid, shared_dir   # build 顶层 import 本模块，这里函数内取
+    try:
+        if not extract_valid(c, game, parked=True):
+            return False
+        rows = (shared_dir(c, game) / "extract/unpack.tsv").read_text(encoding="utf-8").splitlines()
+        return int(dict(r.split("\t", 1) for r in rows if "\t" in r).get("programs", 1)) == 1
+    except (Failure, OSError, ValueError, KeyError):
+        return False
+
+
+def source_volume(path, volumes="/Volumes"):
+    """原件在哪块外接盘、接着没有 → (盘名, 接着没有)。不在外接盘上（本机磁盘、别的系统）→ ("", True)"""
+    parts, base = Path(path).parts, Path(volumes).parts
+    if len(parts) <= len(base) or parts[:len(base)] != base:
+        return "", True
+    return parts[len(base)], os.path.ismount(os.path.join(volumes, parts[len(base)]))
+
+
+def missing_files(c, game):
+    """catalog 的 missingFiles：不在的原件逐个给文件名、位置、所在的盘、盘接着没有，界面据此写自己的文案（原句 missing 照旧给）"""
+    out = []
+    for source in absent_sources(c, game):
+        volume, mounted = source_volume(source)
+        out.append(dict(name=source.name, folder=str(source.parent), volume=volume, mounted=mounted))
+    return out
+
+
 def requirement_errors(c, game):
     missing = []
     selected = selected_packages(game)
@@ -1856,11 +1980,9 @@ def requirement_errors(c, game):
         missing.append(Failure("缺游戏本体：只放了更新或 DLC，把本体的 NSP / XCI 也放进来", code="input_base_missing"))
     if guest_32bit(selected):
         missing.append(Failure("这款是 32 位游戏，目前不支持", code="guest_isa_unsupported"))
-    for p in selected:
-        source = source_path(c, p)
-        # 解包目录（format=dump/extract/loose）是目录，其余原件是文件
-        is_extract = p.get("format") in ("dump", "extract", "loose")
-        if not (source.is_dir() if is_extract else source.is_file()):
+    absent = absent_sources(c, game)
+    if absent and not packs_from_unpack(c, game):
+        for source, p in absent.items():   # 本体、更新、DLC 在同一个文件里时只报一次
             missing.append(Failure(f"找不到游戏文件「{source.name}」：它所在的磁盘没接上，或文件被挪走了。接上磁盘，或重新添加这款游戏"
                                    if Path(p["path"]).is_absolute() else "这款游戏的文件找不到了，请重新添加游戏文件。", code="input_missing"))
     return missing
@@ -2249,7 +2371,12 @@ def catalog(c):
     import host_update
     c.begin("读取游戏库")
     startup = c.r.get("startup") is True   # 启动器打开后的第一次刷新（两端前端带 startup: true）
+    pending = []
     if startup:
+        from core import mark_interrupted
+        mark_interrupted(c.private)   # 上次被杀、没写终态的任务记录标成 interrupted（12-28 D-Z7AW：诊断里不再当成「在跑」）
+        import game_delete
+        pending = game_delete.startup(c, c.catalog()["games"])   # 删游戏时勾选的原件、存档没移完就断电 / 被强制结束的：界面问要不要重试
         sweep_residue(c)   # 崩溃 / 断电 / 被杀留下的解包与中间产物：启动时扫一次（剃刀 H14：原先每次刷新都扫两遍；正常失败与取消由 clean_after_stop 当场清）
         sweep_trash(c)   # 删除时挪进 .s2a-trash 而当时没删干净的：同在启动时清一次（玩家反馈 11-11 删除先挪再删）
         sweep_shared_due(c)   # 删除时有别的款在出包、没清成的共用编译缓存：启动时补清（#2916）
@@ -2269,8 +2396,10 @@ def catalog(c):
     except Exception:
         android_shared = None
     for game in cat["games"]:
-        game["missing"] = requirements(c, game)
-        game["requirementDiagnostics"] = [c.describe_failure(error) for error in requirement_errors(c, game)]
+        errors = requirement_errors(c, game)
+        game["missing"] = [str(error) for error in errors]
+        game["missingFiles"] = missing_files(c, game) if any(error.code == "input_missing" for error in errors) else []
+        game["requirementDiagnostics"] = [c.describe_failure(error) for error in errors]
         game["compatibility"] = "unsupported" if guest_32bit(selected_packages(game)) else "experimental"
         game["needsKeys"] = needs_keys(selected_packages(game))   # 出包要不要 prod.keys：前端直接用，不再各算一份格式名单（剃刀 W10）
         image = layout.image_mac(c, game["id"], create=False)
@@ -2358,7 +2487,7 @@ def catalog(c):
         phone_updates = []
     # 这台电脑往几台手机装过游戏（设备记录里有款的）：启动器更新弹窗据此把按钮写成「更新启动器和 iPhone App」（11-16 维护者「点一次完成整个流程」）
     phone_devices = sum(1 for _, r in layout.devices(c) if isinstance(r, dict) and r.get("games"))
-    return dict(games=cat["games"], sgradeBatch=dict((k, sq[k]) for k in ("running", "task", "index", "count")), profiles=[], keys=status, jobs=jobs, phoneUpdates=phone_updates, phoneDevices=phone_devices,
+    return dict(games=cat["games"], sgradeBatch=dict((k, sq[k]) for k in ("running", "task", "index", "count")), profiles=[], keys=status, jobs=jobs, phoneUpdates=phone_updates, phoneDevices=phone_devices, pendingDeletes=pending,
                 engineInfo={"inputConfig": input_supported, "inputConfigReason": input_reason})
 
 
@@ -3012,13 +3141,7 @@ def sweep_residue(c):
     锁内只改名挪进 .s2a-trash，真删放锁外（同 delete）：出包打断留下的几十 GB 在慢盘上删好几分钟，期间开游戏等满 30 秒报忙（D-E4ZS：
     占锁的是刷新游戏库）。没删完的下次启动 sweep_trash 接着删"""
     trashed = []
-
-    def aside(c, root, p):
-        if _is_link(Path(p)) or not Path(p).is_dir():   # 链接与单个文件删得快（链接也不许进回收站），当场删
-            return _rm(c, root, p)
-        moved = _to_trash(c, root, p, "residue")
-        if moved:
-            trashed.append((root, moved))
+    aside = _aside(trashed, "residue")
     try:
         low = any(_kept_mark(c, g["id"]).is_file() and _disk_free(layout.root_of(c, g["id"])) < KEEP_EXTRACT_RESERVE for g in c.catalog()["games"])
         if not low and not _residue(c):
@@ -3035,9 +3158,8 @@ def sweep_residue(c):
                 evict_extracts(c, rm=aside)
     except (Failure, OSError, ValueError):
         pass   # 清不掉不影响读游戏库，下次再扫
-    for root, p in trashed:
-        with contextlib.suppress(Failure, OSError, ValueError):
-            _rm(c, root, p)
+    with contextlib.suppress(Failure, OSError, ValueError):
+        _purge(c, trashed)
 
 
 def prune_build(c, gid, *, retain_compiler=True, record=True, rm=None):
@@ -3086,7 +3208,7 @@ def prune_build(c, gid, *, retain_compiler=True, record=True, rm=None):
                     elif not re.fullmatch(r"direct(_p\d+)?", q.name):
                         _rm_entry(c, q); n += 1
                 continue
-            _rm(c, layout.root_of(c, gid), p); n += 1
+            rm(c, layout.root_of(c, gid), p); n += 1
     # 直连缓存跟 game_caches 取同一处（direct_cache_dir）：游戏在别的盘时它在这款文件夹的 direct-cache/，不在工具缓存下，
     #   删它按 _direct_base 取托管根（诊断#0f1c42 D-CMJ7：「清理缓存」原先拿工具缓存当根删它，报「操作路径不属于托管目录」）
     direct = direct_cache_dir(c, gid)
@@ -3109,78 +3231,77 @@ def drop_from_container(c, gid):
             layout.save_device(c, key, rec)
 
 
+def delete_targets(c, gid, gdir):
+    """删这款要挪走的 [(所在的托管目录, 路径)]：游戏文件夹（有存档就只留存档类）、这款自己的缓存、程序常驻、Mac 游玩目录。
+    各款共用的编译缓存不算（delete_shared_caches 另清）。删除和删除窗口上「释放多少」用同一份"""
+    tool, out = c.tool_root(gid), []
+    if gdir and gdir.exists():
+        # 存档类（layout.save_entries 唯一来源：saves/、save-backups/、save_backup/、SaveData*）有内容就全部保留，其余照删（金手指、mod 不算存档）
+        has_saves = any(layout.has_content(p) for p in layout.save_entries(gdir))   # 只有 .DS_Store 之类不算有存档
+        root = gdir.parent.parent   # 这款所在存放位置的根（root_of 靠 find_game，认不出时会退回默认位置）
+        out += [(root, i) for i in ([i for i in gdir.iterdir() if not layout.is_save_entry(i.name)] if has_saves else [gdir])]
+    shared = {tool / "cache" / "air", tool / "cache" / "pso", tool / "run" / "gal_dl_cache"}   # = shared_compiler_caches(c, gid)
+    out += [(tool, p) for p in game_caches(c, gid) if p not in shared]
+    # 删除游戏 = 从库里删掉、也从各台手机记录摘掉：这款的程序常驻与缓存一并删
+    prog_root = Path(layout.program_root(c, gid))   # 程序常驻所在的根（#2660 跟这款的存放位置走）
+    legacy = [(c.library, c.library / layout.PROGRAMS / gid.upper())] if prog_root != Path(c.library) else []   # 还没搬过来的旧常驻（#2660 之前在默认位置）
+    out += [(prog_root, prog_root / layout.PROGRAMS / gid.upper()), *legacy, (tool, tool / "cache" / "programs" / gid.upper())]   # 最后一条 = programs.cache(c, gid)
+    out.append((c.library, c.library / "temp" / gid))   # Mac 游玩的运行目录（build.launch 的 S2A_DOCS：现编着色器兜底等）只属于这一款，原先删游戏不删（#2916）
+    return [(root, p) for root, p in out if p.exists() or p.is_symlink()]
+
+
 def delete(c):
-    """删除这款游戏（连出包产物与缓存）：iPhone 输出整个目录（IPA / 资源包 / 中间产物）、Mac 构建缓存、game_caches，并从游戏库清单里删掉；
-    保留存档（library/saves/<程序号>）与游戏原件（原地导入的不碰；旧版复制进 library/sources 的托管副本另有「删除托管 NSP 副本」）。
+    """删除这款游戏（连出包产物与缓存）：iPhone 输出整个目录（IPA / 资源包 / 中间产物）、Mac 构建缓存、game_caches，并从游戏库清单里删掉。
+    存档和游戏原件缺省保留；玩家勾了（request.saves / sources）才移到系统废纸篓（game_delete）。旧版复制进 library/sources 的托管副本跟着删，别的款还在用的留着。
+    顺序：从清单拿掉、改名挪走 → 移勾选的 → 真正删文件（慢的在最后）；每一项开始和结束各发一条 removed 事件。
     锁（#2191 出包时放开别的款）：执行锁只拿共享（和别的款的出包 / 起局并行，挡清理 / 整库搬家等全库独占动作）+ 这一款的按款锁（这款在出包 /
     在玩 / 在升级 S 级优化时等它结束）+ 清单锁。这一款刚被取消的任务收尾要杀子进程组：按款锁排队最多 DELETE_LOCK_WAIT_S 秒，
     期间照锁的排队进度说「在等『X』结束」（启动器剃刀 H2）。原先拿执行锁独占：别的款出包十几分钟里删任何一款都等满 120 秒报忙。
     三份全体共用的编译缓存（shared_compiler_caches：别的款出包 / 起局正在读写）不在这把锁里动，锁外没人在出包、在玩时才顺手清（delete_shared_caches）"""
+    import game_delete
     import sgrade
-    with store_meta_quiet(c), c.lock("execution", shared=True, wait=DELETE_LOCK_WAIT_S), \
-            c.lock(sgrade.game_lock(c.r.get("gameId") or ""), wait=DELETE_LOCK_WAIT_S), c.lock():
-        gid = c.game()["id"]
-        c.begin("删除游戏与出包产物")
-        # 上次删到一半（目录删不空）时 game.json 可能已被删掉、find_game 认不出：按索引找回同一个文件夹接着删，
-        #   不能当成「已经没有了」只把条目从清单里去掉、留下残留目录（#433）
-        gdir = layout.find_game(c, gid) or layout.indexed_dir(c, gid)
-        tool = c.tool_root(gid)   # 挪走游戏文件夹之前取：之后认不出这款，会退回默认位置（#2660 工具缓存跟着游戏所在库走）
-        caches = game_caches(c, gid)   # 同上，删前列
-        prog_root = layout.program_root(c, gid)   # 程序常驻所在的根（#2660 跟这款的存放位置走），同上删前取
-        # 先整块挪进存放位置的 .s2a-trash/（同盘改名，原子；有程序正开着里面的文件也挪得动），清单立刻去掉这款，再删挪走的那堆：
-        #   原先边删边可能撞上删不掉的文件（被占用 / 有程序在写），抛出去时清单里还留着这款、目录删了一半，界面成了「找不到游戏文件」，
-        #   下次再删又卡在同一个文件上（11-11 玩家反馈「删除有时生效有时不生效」，真 App 复现）。挪走的删不干净只记黄字，空闲时 sweep_trash 接着删
-        trashed = []
-        if gdir and gdir.exists():
-            # 存档类（layout.save_entries 唯一来源：saves/、save-backups/、save_backup/、SaveData*）有内容就全部保留，其余照删（金手指、mod 不算存档）
-            has_saves = any(layout.has_content(p) for p in layout.save_entries(gdir))   # 只有 .DS_Store 之类不算有存档
-            root = gdir.parent.parent   # 这款所在存放位置的根（root_of 靠 find_game，认不出时会退回默认位置）
-            for item in ([i for i in gdir.iterdir() if not layout.is_save_entry(i.name)] if has_saves else [gdir]):
-                moved = _to_trash(c, root, item, gid)
-                if moved:
-                    trashed.append((root, moved))
-        # 缓存（game_caches：这款的直连库 / 烘焙 / 补丁 / 宽屏，连同删除语义里一并清的共用编库缓存）同样锁内挪进工具缓存根的 .s2a-trash：
-        #   锁一放，别的款出包重建共用缓存、重新加回同一款再出包，都不会和锁外的删除撞在同一个目录上
-        shared = {tool / "cache" / "air", tool / "cache" / "pso", tool / "run" / "gal_dl_cache"}   # = shared_compiler_caches(c, gid)
-        for p in caches:
-            if p in shared or not (p.exists() or p.is_symlink()):
-                continue
-            moved = _to_trash(c, tool, p, gid)
-            if moved:
-                trashed.append((tool, moved))
-        drop_from_container(c, gid)
-        import programs as progs   # 删除游戏 = 从库里删掉、也从各台手机记录摘掉：这款的程序常驻与缓存一并删
-        legacy = [(c.library, c.library / layout.PROGRAMS / gid.upper())] if Path(prog_root) != Path(c.library) else []   # 还没搬过来的旧常驻（#2660 之前在默认位置）
-        for root, d in [(prog_root, prog_root / layout.PROGRAMS / gid.upper())] + legacy + [(tool, tool / "cache" / "programs" / gid.upper())]:   # = progs.cache(c, gid)，删前的根
-            if d.exists():
-                moved = _to_trash(c, root, d, gid)
-                if moved:
-                    trashed.append((root, moved))
-        docs = c.library / "temp" / gid   # Mac 游玩的运行目录（build.launch 的 S2A_DOCS：现编着色器兜底等）只属于这一款，原先删游戏不删（#2916）
-        if docs.exists():
-            moved = _to_trash(c, c.library, docs, gid)
-            if moved:
-                trashed.append((c.library, moved))
-        cat = c.catalog()
-        cat["games"] = [g for g in cat["games"] if g["id"] != gid]
-        atomic(c.library / "catalog.json", cat)
-    trashed += delete_shared_caches(c, gid, tool)
+    if c.r.get("retry") is True or c.r.get("forget") is True:
+        return game_delete.retry(c)
+    with contextlib.ExitStack() as unstoppable:   # 从动手到勾选的都移完，收到停止（启动器退出）先记着
+        with store_meta_quiet(c), c.lock("execution", shared=True, wait=DELETE_LOCK_WAIT_S), \
+                c.lock(sgrade.game_lock(c.r.get("gameId") or ""), wait=DELETE_LOCK_WAIT_S), c.lock():
+            game = c.game(); gid = game["id"]
+            c.begin("删除游戏与出包产物")
+            # 上次删到一半（目录删不空）时 game.json 可能已被删掉、find_game 认不出：按索引找回同一个文件夹接着删，
+            #   不能当成「已经没有了」只把条目从清单里去掉、留下残留目录（#433）
+            gdir = layout.find_game(c, gid) or layout.indexed_dir(c, gid)
+            place = gdir.parent.parent if gdir else c.library
+            tool = c.tool_root(gid)   # 挪走游戏文件夹之前取：之后认不出这款，会退回默认位置（#2660 工具缓存跟着游戏所在库走）
+            targets = delete_targets(c, gid, gdir) + [(c.library, p) for p in game_delete.originals(c, game, c.catalog()["games"])[0] if p.exists()]   # 同上，删前列
+            record = game_delete.prepare(c, game, gdir)   # 从清单拿掉以后就查不到位置了
+            tell = game_delete.teller(c, 1 + len(record["items"] if record else ()))
+            unstoppable.enter_context(game_delete.unstoppable(c))
+            # 先整块挪进存放位置的 .s2a-trash/（同盘改名，原子；有程序正开着里面的文件也挪得动），清单立刻去掉这款，再删挪走的那堆：
+            #   原先边删边可能撞上删不掉的文件（被占用 / 有程序在写），抛出去时清单里还留着这款、目录删了一半，界面成了「找不到游戏文件」，
+            #   下次再删又卡在同一个文件上（11-11 玩家反馈「删除有时生效有时不生效」，真 App 复现）。挪走的删不干净只记黄字，空闲时 sweep_trash 接着删。
+            #   缓存（这款的直连库 / 烘焙 / 补丁 / 宽屏）同样锁内挪走：锁一放，重新加回同一款再出包，不会和锁外的删除撞在同一个目录上
+            trashed = [(root, moved) for root, p in targets if (moved := _to_trash(c, root, p, gid))]
+            drop_from_container(c, gid)
+            cat = c.catalog()
+            cat["games"] = [g for g in cat["games"] if g["id"] != gid]
+            atomic(c.library / "catalog.json", cat)
+        tell("library", "deleting")
+        failed = game_delete.move(c, gid, record, tell) if record else []
+    freed = _part_bytes([p for _, p in trashed])   # 各款共用的编译缓存不算这款释放的
     # 真正删文件放在锁外（诊断#dab32d：一款 100 GB 级的游戏在慢盘上删了 53 分钟，整段占着执行锁，期间开别的款 6 次全 library_busy）。
-    #   上面已经挪进 .s2a-trash、从清单去掉，别的任务看不到也碰不到这堆文件，不需要锁
-    left = []
-    for root, p in trashed:
-        try:
-            _rm(c, root, p)
-        except (Failure, OSError) as e:
-            if p.exists() or p.is_symlink():   # 删的过程中被别处（启动时的 sweep_trash）删完了，不算没删掉
-                left.append(f"{p.name}（{e}）")
+    #   上面已经挪进 .s2a-trash、从清单去掉，别的任务看不到也碰不到这堆文件，不需要锁；
+    #   12-28 D-Z7AW：锁外删也不在作业里删——作业不结束，启动器就一直「游戏库忙」、停在 0%，玩家以为卡死关掉。交后台进程删，作业到这里就结束
+    moved = trashed + delete_shared_caches(c, gid, tool)
+    background = trash_background(c, sorted({str(r) for r, _ in moved}))
+    left = [] if background else _purge_here(c, moved)
     if left:
         c.diagnostic("这款已从游戏库删掉；有几个文件当时删不掉（可能正被别的程序打开），S2Arm 空闲时会再删：" + "；".join(left)[:400],  # 非玩家句
                      code="job_failed", severity="warning")
-    return {}
-
-
-TRASH = ".s2a-trash"   # 每个存放位置根下：删除时先把这款整块挪进来再删（delete），删不干净的空闲时清（sweep_trash）
+        freed = max(0, freed - _part_bytes([p for _, p in trashed]))   # 还占着的不算已释放
+    sizes.subtract(c, place, freed)
+    size = dict(freeingBytes=freed) if background else dict(freedBytes=freed)   # 交后台删的还没真释放，不能说成已释放
+    tell("library", "done", **size)
+    return dict(size, trashedBytes=(record or {}).get("bytes", 0), failed=failed)
 
 
 def _to_trash(c, root, item, gid):
@@ -3203,6 +3324,85 @@ def _to_trash(c, root, item, gid):
     except OSError as e:
         raise Failure(f"删不掉「{item.name}」：{e.strerror or e}。确认这块盘没被设成只读、文件没被别的程序锁住，再删一次。", code="job_failed") from e
     return dest
+
+
+def _aside(trashed, tag):
+    """→ rm(c, 托管根, 路径)：真目录改名挪进托管根的回收站、记进 trashed（锁内只改名，快）；链接与单个文件删得快（链接也不许进回收站），当场删"""
+    def aside(c, root, p):
+        if _is_link(Path(p)) or not Path(p).is_dir():
+            return _rm(c, root, p)
+        moved = _to_trash(c, root, p, tag)
+        if moved:
+            trashed.append((root, moved))
+    return aside
+
+
+def _trash_items(root):
+    t = Path(root) / TRASH
+    try:
+        return [] if _is_link(t) or not t.is_dir() else sorted(t.iterdir())
+    except OSError:
+        return []
+
+
+def purge_trash(roots, progress=None):
+    """删掉各托管根 .s2a-trash/ 下的全部（后台进程 trash_bg.py 用）；删不掉的留着下次再删 → [(路径, 错误)]"""
+    items = [(Path(r), p) for r in roots for p in _trash_items(r)]
+    left = []
+    for n, (root, p) in enumerate(items, 1):
+        try:
+            _rm(None, root, p)
+        except (Failure, OSError) as e:
+            if os.path.lexists(p):   # 删的过程中被别处删完了，不算没删掉
+                left.append((p, e))
+        if progress:
+            progress(n, len(items))
+    return left
+
+
+def trash_background(c, roots):
+    """起脱离本作业的后台进程删这些托管根的回收站（trash_bg.py，起法同 store_meta_background）：作业不等真删，启动器「游戏库忙」随作业结束放掉。
+    起不来（系统拒绝）/ S2A_TRASH_BG=0（作业层单测）→ False，调用方在作业里删"""
+    if os.environ.get("S2A_TRASH_BG", "1") == "0" or not roots:
+        return False
+    import subprocess
+    args = [sys.executable, "-I", "-X", "utf8", "-B", str(Path(__file__).with_name("trash_bg.py")), str(c.private), *[str(r) for r in roots]]
+    common = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    try:
+        if os.name == "nt":
+            flags = 0x00000200 | 0x08000000   # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+            try:
+                subprocess.Popen(args, creationflags=flags | 0x01000000, **common)   # CREATE_BREAKAWAY_FROM_JOB：作业结束不带走它
+            except OSError:
+                subprocess.Popen(args, creationflags=flags, **common)
+        else:
+            subprocess.Popen(args, start_new_session=True, **common)
+        return True
+    except OSError:
+        return False
+
+
+def _purge(c, trashed):
+    """删掉挪进回收站的 [(托管根, 路径)]：交后台删 → []；后台起不来就在作业里删、报进度 → 删不掉的 [「名字（错误）」]"""
+    if trash_background(c, sorted({str(r) for r, _ in trashed})):
+        return []
+    return _purge_here(c, trashed)
+
+
+def _purge_here(c, trashed):
+    """在作业里删、报进度 → 删不掉的 [「名字（错误）」]"""
+    if not trashed:
+        return []
+    c.begin("删除文件")
+    left = []
+    for n, (root, p) in enumerate(trashed, 1):
+        try:
+            _rm(c, root, p)
+        except (Failure, OSError) as e:
+            if p.exists() or p.is_symlink():
+                left.append(f"{p.name}（{e}）")
+        c.progress(n, len(trashed))
+    return left
 
 
 # 私有目录里作业建的临时目录：TemporaryDirectory(dir=c.private) 的缺省名 tmp + 8 位，装机 / 下游装机的 mkdtemp 前缀。只认这几种名字（我们自己建的）
@@ -3249,16 +3449,12 @@ def sweep_private_tmp(c, now=None):
 
 
 def sweep_trash(c):
-    """删掉各存放位置 .s2a-trash/ 里上次没删干净的（delete 挪进来的、已不在游戏库里）；删不掉下次再试，不影响读游戏库"""
-    for root, ok in [(r, ok) for _, root, ok in layout.locations(c) for r in (root, root / "tool-cache")] + [(c.work_root, True)]:   # 工具缓存根（每个存放位置各一份，#2660；库没建好时 = 私有目录那份）：delete 挪进来的这款自己的缓存
-        t = root / TRASH
-        if not ok or not t.is_dir():
-            continue
-        for p in t.iterdir():
-            try:
-                _rm(c, root, p)
-            except (Failure, OSError):
-                pass
+    """删掉各存放位置 .s2a-trash/ 里上次没删干净的（delete 挪进来的、已不在游戏库里）；删不掉下次再试，不影响读游戏库。
+    12-28：交后台进程删（启动时的「读取游戏库」不再等它删完）；起不来才当场删"""
+    roots = [r for _, root, ok in layout.locations(c) if ok for r in (root, root / "tool-cache")] + [c.work_root]   # 工具缓存根（每个存放位置各一份，#2660；库没建好时 = 私有目录那份）：delete 挪进来的这款自己的缓存
+    roots = [r for r in roots if _trash_items(r)]
+    if roots and not trash_background(c, roots):
+        purge_trash(roots)
 
 
 def remove(c):
@@ -3272,17 +3468,22 @@ def remove(c):
 
 
 def clean(c):
+    """清理：kind=cache 清这款的出包缓存与着色器缓存；kind=sources 删旧版复制进库的托管副本。
+    12-28 D-Z7AW：清缓存同删除游戏——锁内只把要删的整块改名挪进回收站（同盘改名，快），锁外交后台删；原先锁内当场删 10 GB 级的
+    出包中间产物，慢盘上好几分钟停在 0%、游戏库一直忙，玩家以为卡死关掉"""
+    trashed = []
+    aside = _aside(trashed, "clean")
     with c.lock("execution"), c.lock():
         game = c.game()
         kind = c.r.get("kind")
         if kind == "cache":
             c.begin("清理构建缓存")
             for target in _build_entries(c, game["id"]):   # 出包日志 build/ios/logs 留着
-                _rm(c, layout.root_of(c, game["id"]), target)
+                aside(c, layout.root_of(c, game["id"]), target)
             shader = layout.path(c, game["id"], "shader-cache", create=False)   # 清缓存 = 本款出包缓存 + 运行时着色器缓存（游戏库结构双端统一「清缓存」）
             if shader.is_dir():
-                _rm(c, layout.root_of(c, game["id"]), shader)
-            prune_build(c, game["id"], retain_compiler=False)   # 用户显式清缓存保留原有全清语义，不套用 Q15 自动保留策略
+                aside(c, layout.root_of(c, game["id"]), shader)
+            prune_build(c, game["id"], retain_compiler=False, rm=aside)   # 用户显式清缓存保留原有全清语义，不套用 Q15 自动保留策略
             from cache_retention import engine_installed_at, prune_tool_keys
             prune_tool_keys(c.work_root, engine_installed_at(c.engine))   # 顺带清当前引擎用不到的工具缓存旧键
             from cache_retention import trim_build_caches
@@ -3296,6 +3497,10 @@ def clean(c):
         else:
             raise Failure("未知清理类型。")
         sizes.refresh(c, game["id"])
+    left = _purge(c, trashed)
+    if left:
+        c.diagnostic("缓存已清；有几个文件当时删不掉（可能正被别的程序打开），S2Arm 空闲时会再删：" + "；".join(left)[:400],  # 非玩家句
+                     code="job_failed", severity="warning")
     return {}
 
 
@@ -3371,17 +3576,17 @@ def selfsign_imgs(c, gid):
     return out
 
 
-def _part_bytes(paths):
+def _part_bytes(paths, memo=None):
     by_dev = {}
     for p in paths:
         try:
             by_dev.setdefault(p.lstat().st_dev, []).append(p)
         except OSError:
             pass
-    return sum(disk_bytes(v, dev) for dev, v in by_dev.items())
+    return sum(disk_bytes(v, dev, memo=memo) for dev, v in by_dev.items())
 
 
-def freeable(parts):
+def freeable(parts, memo=None):
     """{部件 id: [路径…]} → {勾选组合键: 删掉这几项真能腾出的字节}，组合键是排好序的部件 id 用「+」连（全部非空组合都给）。
     只按目录各自量再相加会多算（玩家报：一款游戏 Mac 运行版本 15.45 GB、iPhone 包 15.13 GB，可两份 romfs 是同一组 APFS 克隆块，
     单删 iPhone 包实际只腾出约 1.5 GB）。按「腾出单位」算：
@@ -3395,42 +3600,27 @@ def freeable(parts):
     for part, roots in parts.items():
         visited = set()   # 本部件走过的目录（按 inode）和文件（按路径）：根互相包含只记一次；同一 inode 的两条硬链接各算一份
         for root in roots:
-            try:
-                device = Path(root).lstat().st_dev
-            except OSError:
-                continue
-            stack = [os.fspath(root)]
+            top = _node(os.fspath(root))
+            stack = [top] if top else []
             while stack:
-                path = stack.pop()
-                try:
-                    st = os.lstat(path)
-                except OSError:
+                path, dev, ino, kind, alloc, links, clone = stack.pop()
+                if dev != top[1] or kind == "l":
                     continue
-                if st.st_dev != device or stat.S_ISLNK(st.st_mode):
-                    continue
-                key = ("inode", st.st_dev, st.st_ino)
-                mark = key if stat.S_ISDIR(st.st_mode) else os.path.normpath(path)
+                key = ("inode", dev, ino)
+                mark = key if kind == "d" else os.path.normpath(path)
                 if mark in visited:
                     continue
                 visited.add(mark)
-                blocks = getattr(st, "st_blocks", None)
-                alloc = blocks * 512 if blocks is not None else st.st_size
-                if stat.S_ISDIR(st.st_mode):
+                if kind == "d":
                     hold(key, alloc, 1, part)
-                    try:
-                        with os.scandir(path) as it:
-                            stack.extend(e.path for e in it)
-                    except OSError:
-                        pass
-                    continue
-                clone = _CloneInfo.get(path) if stat.S_ISREG(st.st_mode) and alloc else None
-                if clone and clone[2] >= 2 and 0 <= clone[0] <= alloc:
-                    hold(key, clone[0], max(1, st.st_nlink), part)
+                    stack.extend(_children(path, memo))
+                elif clone and clone[2] >= 2 and 0 <= clone[0] <= alloc:
+                    hold(key, clone[0], max(1, links), part)
                     if key not in seen_inodes.setdefault(clone[1], set()):   # 族里的份数按 inode 数（硬链接不算多一份）
                         seen_inodes[clone[1]].add(key)
-                        hold(("clone", st.st_dev, clone[1]), alloc - clone[0], clone[2], part)
+                        hold(("clone", dev, clone[1]), alloc - clone[0], clone[2], part)
                 else:
-                    hold(key, alloc, max(1, st.st_nlink), part)
+                    hold(key, alloc, max(1, links), part)
     ids = sorted(parts)
     out = {}
     for mask in range(1, 1 << len(ids)):
@@ -3442,6 +3632,27 @@ def freeable(parts):
 def space_key(ids):
     """勾选组合 → freeable 的键"""
     return "+".join(sorted(ids))
+
+
+def _space_row(c, g, parts, combos, kept, done=()):
+    """一款的占用。每行是「只删这一项」腾出的字节；几项共用的克隆块只在都勾上时算进合计（combos），sharedBytes = 全勾比各项单删相加多出的部分。
+    done：已经删掉的部件——它们变 0，剩下的按「连同已删的一起删 − 已删的」算（几项共用的块，别的几份都删了，留下的这份才算得进来），不用重扫"""
+    shown = [(k, t, r) for k, t, r in SPACE_PARTS if k not in ("legacy", "selfsign", "android") or parts[k]]   # 没有旧版残留 / 没自签导出 / 没出过安卓包就不显示
+    if done:
+        base = combos[space_key(done)]
+        combos = {k: combos[space_key({*k.split("+"), *done})] - base for k in combos}
+    ids = [k for k, _, _ in shown]
+    combos = {k: v for k, v in combos.items() if set(k.split("+")) <= set(ids)}
+    return dict(gameId=g["id"], name=game_custom(c, g["id"])["name"] or g.get("name") or g["id"],
+                parts=[dict(id=k, title=t, rebuild=r, bytes=combos[k]) for k, t, r in shown],
+                combos=combos, sharedBytes=combos[space_key(ids)] - sum(combos[k] for k in ids), kept=kept)
+
+
+def _space_scan(c, g, memo=None):
+    """扫一遍这款 → (部件路径, 组合账, 不给删的几项)"""
+    parts = space_parts(c, g["id"])
+    combos = freeable({k: parts[k] for k, _, _ in SPACE_PARTS}, memo)
+    return parts, combos, [dict(id=k, bytes=_part_bytes(parts[k], memo)) for k in SPACE_KEPT]
 
 
 def space_survey(c):
@@ -3456,42 +3667,98 @@ def space_survey(c):
     rows = []
     for g in games:
         c.check()
-        parts = space_parts(c, g["id"])
-        shown = [(k, t, r) for k, t, r in SPACE_PARTS if k not in ("legacy", "selfsign", "android") or parts[k]]   # 没有旧版残留 / 没自签导出 / 没出过安卓包就不显示
-        combos = freeable({k: parts[k] for k, _, _ in shown})
-        # 每行是「只删这一项」腾出的字节；几项共用的克隆块只在都勾上时算进合计（combos），sharedBytes = 全勾比各项单删相加多出的部分
-        rows.append(dict(gameId=g["id"], name=game_custom(c, g["id"])["name"] or g.get("name") or g["id"],
-                         parts=[dict(id=k, title=t, rebuild=r, bytes=combos[k]) for k, t, r in shown],
-                         combos=combos, sharedBytes=combos[space_key(k for k, _, _ in shown)] - sum(combos[k] for k, _, _ in shown),
-                         kept=[dict(id=k, bytes=_part_bytes(parts[k])) for k in SPACE_KEPT]))
+        rows.append(_space_row(c, g, *_space_scan(c, g)))
     return dict(games=rows)
 
 
+def _part_root(c, gid, part, p):
+    """部件里这一条归哪个托管目录（_rm / _to_trash 的检查用）"""
+    tool = c.tool_root(gid)
+    return tool if p.is_relative_to(tool) else c.library if part in ("selfsign", "android") or p == wire_shaders(c, gid) else layout.root_of(c, gid)
+
+
+def _trash_leftovers(c, gid):
+    """上次这款删到一半留在回收站中转里的 → [(托管目录, 路径)]"""
+    out = []
+    for root in dict.fromkeys((layout.root_of(c, gid), c.tool_root(gid), c.library)):
+        t = root / TRASH
+        out += [(root, p) for p in layout.entries(t, f"{gid}-*")] if t.is_dir() else []
+    return out
+
+
 def space_free(c):
-    """删这款勾选的部件（request.parts = 部件 id 列表，只认 SPACE_PARTS 里的）。有任务在跑拒绝；返回各部件删前字节与释放合计"""
+    """删这款勾选的部件（request.parts = 部件 id 列表，只认 SPACE_PARTS 里的）。有任务在跑拒绝；返回各部件删前字节与释放合计。
+    删前扫一遍，之后每删完一项都从这份清单里扣（占用空间四类、剩下几项的大小、合计），写回 game.json，不再重扫。
+    每项先改名挪进 .s2a-trash 再删：删到一半不会留下半份还被当成能用的。每项开始、删完、没删完各发一条 freed 事件；
+    有一项没删完照样删其余的，最后照实报失败（已删的算数）"""
     want = c.r.get("parts")
-    ids = {k for k, _, _ in SPACE_PARTS}
+    ids = [k for k, _, _ in SPACE_PARTS]
     if not isinstance(want, list) or not want or any(p not in ids for p in want):
         raise Failure("要删除的部件不对：只能选" + "、".join(t for _, t, _ in SPACE_PARTS) + "。")  # 非玩家句
     with c.lock("execution"), c.lock():
-        gid = c.game()["id"]
+        game = c.game(); gid = game["id"]
         c.begin("释放空间")
         if "legacy" in want:   # 老玩家的现行产物根是装机的唯一来源：删之前先存成容器件，否则装机会报 container_stale
             from ipa import product_root
             root = product_root(c, gid)
             if root is not None and not layout.has_ios_kit(c, gid):
                 save_container_kit(c, gid, root)
-        parts, tool = space_parts(c, gid), c.tool_root(gid)
-        # 腾出多少按删前的组合账算（同 space_survey 的合计）：逐项「删前 − 删后」会把共用克隆块记在最后删的那项上、单项又各算一遍
-        combos = freeable({k: parts[k] for k, _, _ in SPACE_PARTS})
-        freed, done = combos[space_key(want)], []
-        for k in [k for k, _, _ in SPACE_PARTS if k in want]:
-            for p in parts[k]:
-                root = tool if p.is_relative_to(tool) else c.library if k in ("selfsign", "android") or p == wire_shaders(c, gid) else layout.root_of(c, gid)
-                _rm(c, root, p)
-            done.append(dict(id=k, bytes=combos[k]))
-        sizes.refresh(c, gid)
-        return dict(gameId=gid, parts=done, freedBytes=freed)
+        games, place, memo = c.catalog()["games"], layout.root_of(c, gid), {}
+        parts, combos, kept = _space_scan(c, game, memo)
+        measured = sizes.measure(c, gid, games, memo=memo)   # 把四类要用的目录也记进同一份清单
+        want = [k for k in ids if k in want]
+        stale = _trash_leftovers(c, gid)
+        stale_bytes = _part_bytes([p for _, p in stale])
+        done, failed, gone, rows = [], [], set(), []
+
+        def freed():
+            return (combos[space_key(done)] if done else 0) + (stale_bytes if stale is None else 0)
+
+        def tell(part, state, **extra):
+            c.emit("freed", part=part, partState=state, partIndex=len(done) + len(failed), partCount=len(want), location=str(place), transient=True, **extra)
+
+        for k in want:
+            before = freed()
+            tell(k, "deleting", bytes=combos[space_key([*done, k])] - (combos[space_key(done)] if done else 0) + (stale_bytes if stale else 0), freedBytes=before)
+            try:
+                for root, p in stale or ():   # 上次没删完的先删掉
+                    _rm(c, root, p)
+                stale = None
+                for p in parts[k]:
+                    root = _part_root(c, gid, k, p)
+                    if _is_link(p):
+                        _rm(c, root, p)
+                        continue
+                    aside = _to_trash(c, root, p, gid)
+                    gone.add(os.fspath(p))
+                    if aside is not None:
+                        _rm(c, root, aside)
+            except (Failure, OSError) as e:
+                failed.append(e if isinstance(e, Failure) else Failure(f"删不掉「{getattr(e, 'filename', None) and Path(e.filename).name or k}」：{e.strerror or e}。确认这块盘没被设成只读、文件没被别的程序锁住，再删一次。", code="job_failed"))
+                measured = sizes.measure(c, gid, games)   # 这一项剩多少不知道：只重量这一款
+                layout.write_sizes(c, gid, measured)
+                tell(k, "failed", bytes=0, freedBytes=freed(), sizes=sizes.for_catalog(c, gid, games), reason=str(failed[-1]), diskFreeBytes=_disk_free(place))
+                continue
+            done.append(k)
+            if failed:
+                measured = sizes.measure(c, gid, games)
+            else:
+                measured = sizes.measure(c, gid, games, memo=memo, gone=gone)
+            layout.write_sizes(c, gid, measured)
+            rows.append(dict(id=k, bytes=freed() - before))
+            sizes.subtract(c, place, rows[-1]["bytes"])
+            tell(k, "done", bytes=rows[-1]["bytes"], freedBytes=freed(), sizes=sizes.for_catalog(c, gid, games), diskFreeBytes=_disk_free(place),
+                 game=_space_row(c, game, parts, combos, kept, done))
+        if failed:
+            raise failed[0]
+        return dict(gameId=gid, parts=rows, freedBytes=freed())
+
+
+def _disk_free(root):
+    try:
+        return shutil.disk_usage(root).free
+    except OSError:
+        return None
 
 
 def validate_input(config):

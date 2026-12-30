@@ -165,7 +165,7 @@ static void wsi_consume_acquired(struct nvn_gpu_surface_s *s) {
     if (s->acquire_pending) memset(s->acquire_pending, 0, (size_t)s->nimages + 1);
     // 最后一次呈现对「呈现信号量」的等待要到队列空了才算结束：之后才能销毁那把信号量
     pthread_mutex_lock(&g_submit_mu);
-    vkQueueWaitIdle(g.queue);
+    { int _hl = NVK_HL_BEGIN(); vkQueueWaitIdle(g.queue); NVK_HL_END(_hl); }
     pthread_mutex_unlock(&g_submit_mu);
 }
 
@@ -211,12 +211,12 @@ static int wsi_wait_acquire_free(uint64_t seq, uint64_t timeout_ns) {
     if (!seq) return 0;
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
     int ok = 1;
-    pthread_mutex_lock(&g_mu);
+    NVK_HL_MUTEX_LOCK(&g_mu);
     while (g.wsi_done < seq && !g.device_lost && !g.stop) {
         uint64_t now = now_ns();
         if (now >= deadline) { ok = 0; break; }
         struct timespec ts; deadline_after(&ts, deadline - now);
-        pthread_cond_timedwait(&g_cv, &g_mu, &ts);
+        NVK_HL_COND_TIMEDWAIT(&g_cv, &g_mu, &ts);
     }
     if (g.wsi_done < seq && (g.device_lost || g.stop)) ok = g.device_lost ? -2 : -3;
     pthread_mutex_unlock(&g_mu);
@@ -227,12 +227,12 @@ static int wsi_wait_acquire_free(uint64_t seq, uint64_t timeout_ns) {
 static int wsi_wait_drained(uint64_t timeout_ns) {
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
     int ok = 1;
-    pthread_mutex_lock(&g_mu);
+    NVK_HL_MUTEX_LOCK(&g_mu);
     while (g.qhead || g.busy) {
         uint64_t now = now_ns();
         if (now >= deadline) { ok = 0; break; }
         struct timespec ts; deadline_after(&ts, deadline - now);
-        pthread_cond_timedwait(&g_cv, &g_mu, &ts);
+        NVK_HL_COND_TIMEDWAIT(&g_cv, &g_mu, &ts);
     }
     pthread_mutex_unlock(&g_mu);
     return ok ? 0 : -1;
@@ -399,7 +399,9 @@ nvn_gpu_rc nvn_gpu_drawable_acquire(nvn_gpu_surface s, uint64_t timeout_ns, void
         if (fr == -2) return fail(err, NVN_GPU_E_DEVICE, "设备已丢失：上一次等这把取图信号量的呈现段不会再完成");
         if (fr == -3) return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭");
         if (fr) return fail(err, NVN_GPU_E_TIMEOUT, "上一次等这把取图信号量的呈现段还没确认完成");
+        int _hl_acq = NVK_HL_BEGIN();
         VkResult r = vkAcquireNextImageKHR(g.d, s->swapchain, timeout_ns, s->acquire[sem], VK_NULL_HANDLE, &idx);
+        NVK_HL_END(_hl_acq);
         clock_gettime(CLOCK_MONOTONIC, &q1); __atomic_fetch_add(&g_acq_ns, (uint64_t)(q1.tv_sec - q0.tv_sec) * 1000000000ull + (uint64_t)q1.tv_nsec - (uint64_t)q0.tv_nsec, __ATOMIC_RELAXED);
         if (r == VK_TIMEOUT || r == VK_NOT_READY) return fail(err, NVN_GPU_E_TIMEOUT, "没有空闲的交换链图");
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { s->outdated = 1; return fail(err, NVN_GPU_E_OUTDATED, "交换链已过期"); }
@@ -1286,7 +1288,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         single_logged = 1;
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", "上屏合成：单遍清边与滤波绘制");
     }
-    r = vkQueuePresentKHR(g.queue, &pi);
+    { int _hl_pres = NVK_HL_BEGIN(); r = vkQueuePresentKHR(g.queue, &pi); NVK_HL_END(_hl_pres); }
     pthread_mutex_unlock(&g_submit_mu);
     s->presents++;
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {

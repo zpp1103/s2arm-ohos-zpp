@@ -186,7 +186,7 @@ static leaf_t *leaf_make(uintptr_t pn) {                      // 非信号路径
     atomic_store_explicit(&g_top[t], l, memory_order_release); return l;
 }
 static void sigsafe_hex(const char *tag, uint64_t v) { char b[192]; int n = 0; for (const char *t = tag; *t && n < 160; ) b[n++] = *t++; for (int i = 60; i >= 0; i -= 4) b[n++] = "0123456789abcdef"[(v >> i) & 15]; b[n++] = ' '; write(2, b, (size_t)n); }
-// 诊断 S2A_TRACK_FAULTDIAG=1（缺省关；高频重复缺页排查：同 tid 同 pc 的 SIGSEGV 每 1 ms 一条持续 17 s，处理器静默重执行）：
+// 诊断 S2A_TRACK_FAULTDIAG=1（缺省关；12-18 鸿蒙巫师3 有声无画：同 tid 同 pc 的 SIGSEGV 每 1 ms 一条持续 17 s，处理器静默重执行）：
 // s2a_track_fault 每个返回点记分支号，同页第 1/2/10/100/1000/5000/20000 次缺页各打一行页快照。信号上下文：只用 write(2) 与静态数组，不分配不加锁。
 static int g_fdiag;   // 0 = 未读环境变量；1 = 关；2 = 开
 static _Atomic uint32_t g_fdiag_n[64];   // 按页号哈希的重复计数（冲突只影响打印次数，不影响判定）

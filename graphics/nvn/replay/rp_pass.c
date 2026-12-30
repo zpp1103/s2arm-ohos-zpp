@@ -70,6 +70,8 @@ static struct {
     float rs;                     // 内部分辨率：当前通道的比例（rp_rscale.h；1 = 原尺寸）。通道尺寸、视口 / 裁剪 / 清除矩形按它从游戏坐标换成存储坐标
     uint32_t pass_w, pass_h;    // 实际公共通道尺寸；不跨视图 pin 窗口保存可重录的后端句柄
 } P = {.want_colors = 0xff, .rs = 1.0f, .ds_next_use = 1};
+static uint64_t g_pass_opened_total;   // 进程累计已向后端打开的渲染通道数（只增不减，供 rp_exec.c 按通道数切段 nvk_split_passes 求差）
+uint64_t rp_pass_opened_total(void) { return __atomic_load_n(&g_pass_opened_total, __ATOMIC_RELAXED); }
 
 // 视图看到的尺寸（像素）。块压缩基底配非压缩视图（一块当一个像素，见 bc_view）时按块数算：通道、整屏清除判断、清除矩形都用它
 static int bc_view(const tex_t *t, const view_t *v, int has_v, uint32_t *bw, uint32_t *bh);
@@ -1275,6 +1277,7 @@ static void pass_land_full(nvn_gpu_cmd c, nvn_gpu_pass_desc *d, int color,
     }
     nvn_gpu_pass_begin(c, &one);
     nvn_gpu_pass_end(c);
+    __atomic_fetch_add(&g_pass_opened_total, 1, __ATOMIC_RELAXED);
     rp_perf_add(RP_PERF_PASSES, 1);
     rp_tex_mark_gpu_written(t);
     if (rp_pass_fu_enabled() && (color >= 0 || !nvk_fu_reflect_on || !nvk_fu_reflect_on() || fu_ds_clear(&one)))
@@ -1712,6 +1715,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         if (d.stencil.view) o += snprintf(b + o, sizeof b - (size_t)o, " 模载%d存%d", (int)d.stencil.load, (int)d.stencil.store);
         snprintf(b + o, sizeof b - (size_t)o, " 区%d,%d %ux%u 遮%d", d.area_x, d.area_y, d.area_w, d.area_h, (int)d.occlusion); rp_rec_note(b); }
     nvn_gpu_pass_begin(c, &d);
+    __atomic_fetch_add(&g_pass_opened_total, 1, __ATOMIC_RELAXED);
     rl_note(&d);
     // 大附件已单独落地；剩下的 CLEAR 尺寸等于公共范围，开通道后才可标 fresh。
     if (rp_pass_fu_enabled()) {

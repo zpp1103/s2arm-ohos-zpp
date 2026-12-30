@@ -2,6 +2,9 @@
 #include "nvn_pipe_flight.h"
 
 #include <string.h>
+#if defined(__OHOS__)
+#include "../../../runtime/include/s2a_hlock.h"
+#endif
 
 // 首次进入时在锁内做一遍初始化（pthread_once 的回调不带参数，每个 nvk_pf 各自一份 once 反而要
 // 「全局登记正在初始化的表」；这把锁本来就护整张表，第一次初始化也放在这里，语义相同且无全局状态）。
@@ -66,9 +69,15 @@ void nvk_pf_publish(nvk_pf *t, int handle, void *obj, int code, const char *why)
 }
 int nvk_pf_wait(nvk_pf *t, int handle, void **obj, char *why, size_t why_cap) {
     if (!t || handle < 0 || handle >= NVK_PF_MAX || !obj) return -1;
+#if defined(__OHOS__)
+    hl_mutex_lock(&t->mu);
+    struct nvk_pf_ent *e = &t->ent[handle];
+    while (e->used && !e->done) hl_cond_wait(&e->cv, &t->mu);
+#else
     pthread_mutex_lock(&t->mu);
     struct nvk_pf_ent *e = &t->ent[handle];
     while (e->used && !e->done) pthread_cond_wait(&e->cv, &t->mu);
+#endif
     int code = e->used ? e->code : 0;
     void *got = e->used ? e->obj : NULL;
     if (e->used && why && why_cap) { strncpy(why, e->why, why_cap - 1); why[why_cap - 1] = 0; }

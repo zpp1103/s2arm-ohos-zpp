@@ -49,6 +49,7 @@ struct rp_rec {
     struct sub *sub;       // 当前段挂着的完成后副作用
     uint32_t mid;          // 这次提交已经用掉几个中间值
     uint64_t split_base;   // 上次中途交段时的累计绘制笔数
+    uint64_t split_pass_base; // 上次中途交段时的累计开通道数（nvk_split_passes）
     int ret_n;             // OP_CALL 嵌套深度
     int pass_cuts;         // 这次提交里已在通道中途切过几次
     int skip_defer;        // 并行录制者模式：defer 类的 CPU 侧已由前缀走做过

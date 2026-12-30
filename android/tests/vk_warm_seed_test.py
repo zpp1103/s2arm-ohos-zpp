@@ -11,6 +11,7 @@
   ⑦ 不论翻译器闭包都收（12-02 定）：闭包 A / B 各记一份 → 同一个 seed/、取条目多的（闭包 B 那份），不打红；工具没有按闭包筛的参数
   ⑤ 没有来源 / 来源不存在：输出目录是空的、退 0、汇总行写「空」
   ⑥ 默认来源：S2A_VK_WARM_SOURCES 没给时读 <S2A_RUN_ROOT>/s2arm/vk_warm/<程序号>/
+  ⑧ 工具手抄的宿主格式常量（管线配方字节宽、格式版本、程序清单版本 / magic / 上限、种子目录）与宿主 C 源码 #define 逐个一致
 """
 import hashlib
 import os
@@ -181,6 +182,42 @@ class T(unittest.TestCase):
         self.assertEqual(got[f'{self.dir_a}/{pn}'], pbb)   # 闭包 B 那份条目多：照收，不因闭包不同落选
         self.assertNotIn('【红】', out)
         self.assertNotIn('--closure', read(TOOL).decode())
+
+
+class HostConstants(unittest.TestCase):
+    """⑧ 工具手抄的宿主格式常量与宿主源码逐个一致（12-27：宿主 0effb90cfd 把 NVK_PW_DESC_BYTES 352→416，工具没跟，
+    出包从此一条管线种子都收不到也不报错）。期望值从宿主 C 源码的 #define 现读，不调被测实现的逻辑"""
+    NATIVE = os.path.join(HERE, '..', 'native')
+
+    def define(self, rel, name):
+        import re
+        with open(os.path.join(self.NATIVE, rel), encoding='utf-8') as f:
+            m = re.search(r'^#define\s+' + name + r'\s+(\S+)', f.read(), re.M)
+        self.assertIsNotNone(m, f'{rel} 里没有 #define {name}（宿主改名了，这里和工具要同批改）')
+        v = m.group(1)
+        return v.strip('"') if v.startswith('"') else int(v.rstrip('uU'), 0)
+
+    def test_8_constants_match_host(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('vk_warm_seed', TOOL)
+        tool = importlib.util.module_from_spec(spec); spec.loader.exec_module(tool)
+        pipe_c, pipe_h, prog_c, prog_h = 'nvn/nvn_vk_pipe_warm.c', 'nvn/nvn_vk_pipe_warm.h', 'nvn/nvn_vk_prog_warm.c', 'nvn/nvn_vk_prog_warm.h'
+        pairs = [('PIPE_DESC', tool.PIPE_DESC, pipe_h, 'NVK_PW_DESC_BYTES'),
+                 ('PIPE_FORMAT', tool.PIPE_FORMAT, pipe_c, 'NVK_PW_FORMAT'),
+                 ('PIPE_HDR', tool.PIPE_HDR, pipe_c, 'NVK_PW_HDR'),
+                 ('PIPE_MAX', tool.PIPE_MAX, pipe_c, 'NVK_PW_MAX_HARD'),
+                 ('PROG_MAGIC', tool.PROG_MAGIC, prog_c, 'NVK_PROG_WARM_MAGIC'),
+                 ('PROG_VERSION', tool.PROG_VERSION, prog_c, 'NVK_PROG_WARM_VERSION'),
+                 ('PROG_MAX', tool.PROG_MAX, prog_c, 'NVK_PROG_WARM_ABS_MAX'),
+                 ('PROG_C1_MIN', tool.PROG_C1_MIN, prog_h, 'NVK_PROG_REC_C1_MIN'),
+                 ('PROG_C1_MAX', tool.PROG_C1_MAX, prog_h, 'NVK_PROG_REC_C1_MAX'),
+                 ('PROG_INPUT_MAX', tool.PROG_INPUT_MAX, 'direct/input_identity.h', 'S2A_INPUT_IDENTITY_MAX')]
+        for mine, got, rel, name in pairs:
+            with self.subTest(mine):
+                self.assertEqual(got, self.define(rel, name), f'工具 {mine}={got} 与宿主 {rel} {name} 不一致')
+        seed_dir = self.define(prog_c, 'NVK_PROG_WARM_SEED_DIR')
+        self.assertEqual(tool.SEED_DIR, seed_dir.rsplit('/', 1)[-1])
+        self.assertEqual(DESC, self.define(pipe_h, 'NVK_PW_DESC_BYTES'), '本测试夹具的 DESC 也要跟宿主')
 
 
 if __name__ == '__main__':

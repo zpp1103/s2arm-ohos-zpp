@@ -170,7 +170,7 @@ typedef struct {
   uint32_t one_w;
   int one_ok;
   jmp_buf err, local;
-  int guarding, android, ohos, far, below, sdk_cut, signed_jt, acq_off, rel_off;
+  int guarding, android, ohos, far, below, sdk_cut, signed_jt, acq_off, rel_off, x18_rename_off;
   /* 双补丁岛（原生层 10-30）：dual = 本轮前岛（基址前）与后岛（映像后）都是候选；patch / po 是当前岛，patch2 / po2 是另一个岛（切岛 = 整体交换），
    * swapped = 当前岛不是本布局原来的那个岛；range_err = 本单元最近一次失败是 B 越射程；range_miss = 本轮出现过越射程 */
   int dual, swapped, range_err, range_miss;
@@ -1160,7 +1160,7 @@ static int pick_dead_gp2(const Ins* x, A a1, A a2, int budget, int* s, int* t, i
 static int pick_dead_any(const Ins* x, int* s, int* t, int* v, int budget) {
   return pick_dead_gp2(x, x->at + 4, -1, budget, s, t, v);
 }
-static uint32_t subst(const Ins* x, int s) {
+static int subst_try(const Ins* x, int s, uint32_t* out) {
   char want[160] = {0};
   size_t j = 0;
   for (size_t i = 0; operand_text(x)[i] && j + 5 < sizeof(want);) {
@@ -1187,9 +1187,17 @@ static uint32_t subst(const Ins* x, int s) {
         if (mask & (1 << i))
           w = (w & ~(31u << pos[i])) | ((uint32_t)s << pos[i]);
       Ins d;
-      if (decode(w, x->at, &d) && eq(d.m, x->m) && eq(operand_text(&d), want))
-        return w;
+      if (decode(w, x->at, &d) && eq(d.m, x->m) && eq(operand_text(&d), want)) {
+        *out = w;
+        return 1;
+      }
     }
+  return 0;
+}
+static uint32_t subst(const Ins* x, int s) {
+  uint32_t w = 0;
+  if (subst_try(x, s, &w))
+    return w;
   fail("subst fail %" PRIx64 " %s %s", (uint64_t)x->at, x->m, operand_text(x));
   return 0;
 }
@@ -6259,6 +6267,229 @@ static void pac_strip(void) {
     bump(k);
   }
 }
+/* OHOS 纯叶函数本地 x18 寄存器重命名（2026-12-30 D3 adler32 热点根治）：
+ *   Switch 编译器可把 x18/w18 当作普通调用方保存临时寄存器（如 D3 16 字节展开的 adler32 内循环每 16 字节 30 条 w18 指令）；
+ *   OHOS 须保留硬件 x18，逐条改写为 16 指令 TSD 跳板会使热点循环降速 ~30×。
+ *   在严格满足以下全部条件时，把整函数内的 x18/w18 原地等长重命名为一个整函数未碰过的调用方保存寄存器 R（零跳板、不碰硬件 x18）：
+ *     1. 仅 OHOS 且未置 x18_rename_off（S2A_REWRITE_X18_RENAME=0 可一键关闭；苹果/安卓产物逐字节不变）；
+ *     2. f = func_of(at) 为有界代码段函数（长度 ≤ 64 KiB），入口为 0、.eh_frame FDE 起点、或前一条无法顺序落入；
+ *     3. 函数内含 ≥1 个 x18 点，无非 x18 改写点，无社区补丁认领点；
+ *     4. 纯叶自封闭 CFG：无 bl/blr/br/svc/系统/异常指令，仅允许普通 ret（0xd65f03c0），所有直接分支目标落在 [f.a, eff_b) 内，
+ *        末条有效指令为 ret 或内部无条件 b（尾部对齐填充 nop/udf #0 剔除后检查）；
+ *     5. 全代码段不存在来自函数外的直接分支跳入函数内部 (f.a, eff_b)；
+ *     6. x18 在函数入口 f.a 必死（lv_live 证明所有路径先整写再读或直接返回，不依赖入参 x18）；
+ *     7. 优先从纯临时寄存器 x9–x15、次选未用参数寄存器 x3–x7 中挑出全函数零出现的 R（不读不写、按 AAPCS64 调用方保存）；
+ *     8. 函数内所有 x18 指令均可通过 subst_try 替换为 R 并回解验证无 x18，随后整函数原子提交并同步 g->orig、清 lv 缓存。 */
+static int x18_leaf_entry_ok(A fa) {
+  if (fa == 0 || has(&g->starts, fa)) return 1;
+  A p = fa - 4;
+  while (p >= 0 && fa - p <= 16 && in_code(p)) {
+    uint32_t pw = iw(p);
+    if (pw == 0 || code_ends(pw)) return 1;
+    if (pw == 0xd503201fu) { p -= 4; continue; }
+    return 0;
+  }
+  return p < 0;
+}
+static int x18_leaf_entry_live(A fa, A eff_b) {
+  /* 检查从入口 fa 出发、留在 [fa, eff_b) 内的任一条路径是否会在完整覆盖 x18 之前读取 x18。
+   * 注意 lv_live 的 retk 不含 18（它把 18 当成 ret 活跃）；纯叶函数里遇到早退 ret 且一路未读 x18 不算入口活跃。 */
+  size_t n = (size_t)(eff_b - fa) / 4;
+  uint8_t* seen = zalloc(n);
+  A* st = zalloc((n + 2) * sizeof(A));
+  size_t ns = 0;
+  int live = 0;
+  st[ns++] = fa;
+  while (ns && !live) {
+    A a = st[--ns];
+    if (a < fa || a >= eff_b || ((a - fa) & 3)) { live = 1; break; }
+    size_t idx = (size_t)(a - fa) / 4;
+    if (seen[idx]) continue;
+    seen[idx] = 1;
+    const LvI* e = lv_get(a);
+    if (mask_has(e->rd, 18)) { live = 1; break; }
+    if (mask_has(e->wr, 18)) continue;   /* 本路径已完整覆盖 x18，之后不再依赖入参 */
+    if (e->k == LV_RET) continue;        /* 未读 x18 即返回 */
+    if (e->k == LV_B) { st[ns++] = e->t; continue; }
+    if (e->k == LV_COND) {
+      if (ns + 2 > n + 2) { live = 1; break; }
+      st[ns++] = e->t;
+      st[ns++] = a + 4;
+      continue;
+    }
+    if (e->k == LV_SEQ) { st[ns++] = a + 4; continue; }
+    live = 1;
+  }
+  release(st);
+  release(seen);
+  return live;
+}
+static int x18_leaf_has_ext_entry(const Pair* br_v, size_t br_n, A fa, A eff_b) {
+  size_t lo = 0, hi = br_n;
+  while (lo < hi) {
+    size_t m = lo + (hi - lo) / 2;
+    if (br_v[m].a <= fa) lo = m + 1;
+    else hi = m;
+  }
+  for (size_t i = lo; i < br_n && br_v[i].a < eff_b; i++) {
+    A src = br_v[i].b;
+    if (src < fa || src >= eff_b) return 1;
+  }
+  return 0;
+}
+static void x18_leaf_rename(void) {
+  if (!g->ohos || g->x18_rename_off || !g->sites.n) return;
+  /* 一次性收集全代码段直接分支 (target, source)，用于 O(log N) 检查外部中段跳入 */
+  VEC(Pair) all_br = {0};
+  const A hdr = g->text >= 0x80 && !memcmp(g->img + 0x10, "NRO0", 4) ? 0x80 : 0;
+  for (A a = 0; a + 4 <= (A)g->text; a += 4) {
+    if (a >= 4 && a < hdr) continue;
+    if (!in_code(a)) continue;
+    A t = branch_target(iw(a), a);
+    if (t >= 0 && t < (A)g->text && !(t & 3)) {
+      Pair e = {t, a};
+      PUSH(all_br, e);
+    }
+  }
+  if (all_br.n > 1) qsort(all_br.v, all_br.n, sizeof(Pair), cmppair);
+
+  uint8_t* drop = zalloc(g->sites.n);
+  size_t renamed_fns = 0, renamed_sites = 0;
+  size_t si_idx = 0;
+  while (si_idx < g->sites.n) {
+    if (!eq(g->sites.v[si_idx].kind, "x18") || g->sites.v[si_idx].at >= (A)g->text) { si_idx++; continue; }
+    Pair f = func_of(g->sites.v[si_idx].at);
+    /* 找到覆盖 [f.a, f.b) 的全部 site 区间 [s_lo, s_hi) */
+    size_t s_lo = si_idx;
+    while (s_lo > 0 && g->sites.v[s_lo - 1].at >= f.a) s_lo--;
+    size_t s_hi = si_idx;
+    while (s_hi < g->sites.n && g->sites.v[s_hi].at < f.b) s_hi++;
+    si_idx = s_hi;
+
+    if (f.a < 0 || f.b > (A)g->text || f.a >= f.b || (f.b - f.a) > 0x10000 || (f.a & 3) || (f.b & 3)) continue;
+    if (!x18_leaf_entry_ok(f.a)) continue;
+    if (cp_claimed(f.a, f.b - f.a)) continue;
+
+    /* 区间内只允许 x18 点，不得混有 svc/tpidr/cntpct/ldra/pacga 等非 x18 点 */
+    int non_x18 = 0;
+    for (size_t k = s_lo; k < s_hi; k++)
+      if (!eq(g->sites.v[k].kind, "x18")) { non_x18 = 1; break; }
+    if (non_x18) continue;
+
+    /* 剔除函数末尾对齐填充（udf #0 / nop），检查有效指令区间 [f.a, eff_b) */
+    A eff_b = f.b;
+    while (eff_b > f.a) {
+      uint32_t tw = iw(eff_b - 4);
+      if (tw == 0 || tw == 0xd503201fu) eff_b -= 4;
+      else break;
+    }
+    if (eff_b <= f.a) continue;
+    /* 确保没有 x18 点落在被剔除的末尾区间里 */
+    if (g->sites.v[s_hi - 1].at >= eff_b) continue;
+    /* 末条有效指令必须是普通 ret 或无条件内部 b（禁止顺序落出函数尾） */
+    uint32_t last_w = iw(eff_b - 4);
+    int last_ok = (last_w == 0xd65f03c0u) ||
+                  ((last_w & 0xfc000000u) == 0x14000000u && branch_target(last_w, eff_b - 4) >= f.a && branch_target(last_w, eff_b - 4) < eff_b);
+    if (!last_ok) continue;
+    if (x18_leaf_has_ext_entry(all_br.v, all_br.n, f.a, eff_b)) continue;
+
+    /* 逐条扫描 [f.a, eff_b)：验证纯叶自封闭并收集全部已用通用寄存器 */
+    int ok = 1;
+    uint32_t used_gp = 0;
+    size_t x18_count = 0, x18_reads = 0, x18_writes = 0;
+    for (A a = f.a; a < eff_b && ok; a += 4) {
+      if (!in_code(a)) { ok = 0; break; }
+      uint32_t w = iw(a);
+      Ins x;
+      if (!decode(w, a, &x)) { ok = 0; break; }
+      if (in(x.m, "bl|blr|br|blraa|blrab|blraaz|blrabz|braa|brab|braaz|brabz|svc|hvc|smc|brk|hlt|udf|eret|eretaa|eretab|mrs|msr|sys|sysl|dc|ic|at|tlbi|retaa|retab")) {
+        ok = 0; break;
+      }
+      if (eq(x.m, "ret") && w != 0xd65f03c0u) { ok = 0; break; }
+      A bt = branch_target(w, a);
+      if (bt >= 0 && (bt < f.a || bt >= eff_b)) { ok = 0; break; }
+
+      used_gp |= (uint32_t)(x.regs & 0x7fffffffu);
+      used_gp |= (uint32_t)(x.rd.word[0] & 0x7fffffffu);
+      used_gp |= (uint32_t)(x.wr.word[0] & 0x7fffffffu);
+      const cs_arm64* d = detail(&x);
+      for (int oi = 0; oi < d->op_count; oi++) {
+        const cs_arm64_op* o = &d->operands[oi];
+        if (o->type == ARM64_OP_REG) {
+          int rn = regnum(o->reg);
+          if (rn >= 0 && rn < 31) used_gp |= (1u << rn);
+        } else if (o->type == ARM64_OP_MEM) {
+          int rb = o->mem.base ? regnum(o->mem.base) : -1;
+          int ri = o->mem.index ? regnum(o->mem.index) : -1;
+          if (rb >= 0 && rb < 31) used_gp |= (1u << rb);
+          if (ri >= 0 && ri < 31) used_gp |= (1u << ri);
+        }
+      }
+      if (x.r18 || has18(&x)) {
+        if (in(x.m, "br|blr|ret|b|bl") || (eq(x.m, "ldr") && !strchr(operand_text(&x), '[')) ||
+            pre(operand_text(&x), "sp, ") || pre(operand_text(&x), "wsp, ")) {
+          ok = 0; break;
+        }
+        const LvI* li = lv_get(a);
+        if (mask_has(li->rd, 18)) x18_reads++;
+        if (mask_has(li->wr, 18)) x18_writes++;
+        x18_count++;
+      }
+    }
+    /* 仅当函数内同时存在 x18 写与读（本地临时用法）才重命名；只写不读的 setter / 自检桩（如 F_X18_WRITE）不动 */
+    if (!ok || !x18_count || x18_count != (s_hi - s_lo) || !x18_reads || !x18_writes) continue;
+
+    /* 选择全函数零出现的调用方保存寄存器：先纯临时 x9-x15，次未用参数寄存器 x3-x7 */
+    static const int CAND[] = {9, 10, 11, 12, 13, 14, 15, 3, 4, 5, 6, 7};
+    int target_reg = -1;
+    for (size_t ci = 0; ci < sizeof(CAND) / sizeof(CAND[0]); ci++) {
+      if (!(used_gp & (1u << CAND[ci]))) { target_reg = CAND[ci]; break; }
+    }
+    if (target_reg < 0) continue;
+
+    /* 证明 x18 在函数入口必死（任意路径在覆盖 x18 前均不读 x18，含早退 ret 分支） */
+    if (x18_leaf_entry_live(f.a, eff_b)) continue;
+
+    /* 预验证每条 x18 指令的等长替换编码 */
+    uint32_t* nws = zalloc(x18_count * sizeof(uint32_t));
+    for (size_t k = 0; k < x18_count && ok; k++) {
+      A a = g->sites.v[s_lo + k].at;
+      Ins x, d;
+      if (!decode(iw(a), a, &x) || !subst_try(&x, target_reg, &nws[k]) ||
+          !decode(nws[k], a, &d) || d.r18 || has18(&d)) {
+        ok = 0;
+      }
+    }
+    if (ok) {
+      for (size_t k = 0; k < x18_count; k++) {
+        A a = g->sites.v[s_lo + k].at;
+        put(a, nws[k]);
+        if (g->orig) wr32(g->orig + a, nws[k]);
+        drop[s_lo + k] = 1;
+        bump("x18_leaf_rename");
+      }
+      bump("x18_leaf_fn");
+      renamed_fns++;
+      renamed_sites += x18_count;
+    }
+    release(nws);
+  }
+
+  if (renamed_sites) {
+    size_t w = 0;
+    for (size_t i = 0; i < g->sites.n; i++)
+      if (!drop[i]) g->sites.v[w++] = g->sites.v[i];
+    g->sites.n = w;
+    /* g->orig 已更新，清空 lv_tab 缓存以免后续活跃分析读到旧指令摘要 */
+    if (g->lv_tab) {
+      memset(g->lv_tab, 0, g->lv_cap * sizeof(LvI));
+      g->lv_n = 0;
+    }
+    msg("%s 纯叶 x18 原地重命名：%zu 个函数、%zu 处（零跳板、不碰硬件 x18）\n", g->r.module, renamed_fns, renamed_sites);
+  }
+  release(drop);
+  release(all_br.v);
+}
 static int attempt(const s2a_rewrite_request* r, const s2a_rewrite_options* options, FILE* log, size_t* front, int* dual,
                    size_t* gaps0, Pair** carry, size_t* ncarry) {
   RW *prev = g, *ctx = calloc(1, sizeof(*ctx));
@@ -6276,6 +6507,7 @@ static int attempt(const s2a_rewrite_request* r, const s2a_rewrite_options* opti
   g->signed_jt = options && options->signed_jt;
   g->acq_off = options && options->acq_off;
   g->rel_off = options && options->rel_off;
+  g->x18_rename_off = options && options->x18_rename_off;
   int rc = 1;
   if (!setjmp(g->err)) {
     const char* t = r->target && r->target[0] ? r->target : "apple";
@@ -6302,6 +6534,7 @@ static int attempt(const s2a_rewrite_request* r, const s2a_rewrite_options* opti
     boundaries();
     scan();
     data_in_text();
+    x18_leaf_rename();
     analyze();
     generate();
     sdk_aregion();
